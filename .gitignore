@@ -1,0 +1,42 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+
+# Virtual environments & uv
+.venv/
+venv/
+ENV/
+
+# Testing, linting & typechecking caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.coverage
+coverage.xml
+htmlcov/
+
+# Local secrets & runtime overrides (never commit real credentials)
+.env
+.env.*
+!.env.example
+
+# Local container data & scratch logs
+pgdata/
+clickhouse_data/
+*.log
+tmp/
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

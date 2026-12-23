@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-secrets:
+    name: Hygiene Gate & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check prohibited process jargon in src/ and tests/
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          # Blocks internal drafting jargon and process markers in code/tests
+          pattern = re.compile(
+              r"Wave\x20A|\u6ce2\u6b21|PR\x20#\d+|\u9762\u8bd5",
+              re.IGNORECASE,
+          )
+          roots = [pathlib.Path("src"), pathlib.Path("tests")]
+          violations: list[str] = []
+
+          for root in roots:
+              if not root.exists():
+                  continue
+              for path in sorted(root.rglob("*")):
+                  if not path.is_file():
+                      continue
+                  try:
+                      content = path.read_text(encoding="utf-8")
+                  except UnicodeDecodeError:
+                      continue
+                  for lineno, line in enumerate(content.splitlines(), start=1):
+                      match = pattern.search(line)
+                      if match:
+                          violations.append(f"{path}:{lineno}: matched '{match.group(0)}'")
+
+          if violations:
+              print("Prohibited terms detected in src/ or tests/:", file=sys.stderr)
+              for item in violations:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+
+          print("Hygiene gate passed (0 violations).")
+          PY
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  lint-and-typecheck:
+    name: Lint (ruff) & Typecheck (pyright)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dev tooling
+        run: uv sync --all-groups --no-install-project
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Pyright strict typecheck
+        run: |
+          if [ -d src ] || [ -d tests ]; then
+            uv run pyright
+          else
+            echo "No src/ or tests/ directories present yet; skipping pyright."
+          fi
+
+  test:
+    name: Unit & PG16+pgvector Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # Frozen PG16 + pgvector image (ADR-0001 / DEC-07); equivalent to postgres:16-alpine + pgvector
+        image: pgvector/pgvector:0.8.7-pg16
+        env:
+          POSTGRES_DB: finops_agent
+          POSTGRES_USER: agent_app
+          POSTGRES_PASSWORD: ci_ephemeral_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U agent_app -d finops_agent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql://agent_app:ci_ephemeral_password@127.0.0.1:5432/finops_agent
+      FINOPS_AGENT_EMERGENCY_STOP: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --all-groups --no-install-project
+
+      - name: Verify PG16 + pgvector connectivity
+        run: |
+          uv run python - <<'PY'
+          import os
+          import psycopg
+
+          with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+              with conn.cursor() as cur:
+                  cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                  cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+                  cur.execute("SELECT extname, extversion FROM pg_extension WHERE extname IN ('vector', 'pg_trgm') ORDER BY extname;")
+                  rows = cur.fetchall()
+                  print("Verified extensions:", rows)
+                  assert len(rows) == 2, f"Expected vector and pg_trgm, got {rows}"
+          PY
+
+      - name: Run pytest
+        run: |
+          if [ -d tests ] && find tests -name 'test_*.py' -print -quit | grep -q .; then
+            uv run pytest -v
+          else
+            echo "No pytest suites discovered yet (PR-0 foundation)."
+          fi
