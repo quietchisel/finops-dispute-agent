@@ -1,0 +1,200 @@
+name: finops-dispute-agent
+
+x-chatwoot-env: &chatwoot-env
+  RAILS_ENV: production
+  NODE_ENV: production
+  INSTALLATION_ENV: docker
+  SECRET_KEY_BASE: ${CHATWOOT_SECRET_KEY_BASE:?CHATWOOT_SECRET_KEY_BASE is required}
+  FRONTEND_URL: ${CHATWOOT_BASE_URL:-http://127.0.0.1:3000}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DATABASE: ${CHATWOOT_DB_NAME:-chatwoot_production}
+  POSTGRES_USERNAME: ${CHATWOOT_DB_USER:-chatwoot_app}
+  POSTGRES_PASSWORD: ${CHATWOOT_DB_PASSWORD:?CHATWOOT_DB_PASSWORD is required}
+  REDIS_URL: redis://redis:6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+  ENABLE_ACCOUNT_SIGNUP: "false"
+  SAFE_FETCH_ALLOW_PRIVATE_NETWORK: "true"
+  MALLOC_ARENA_MAX: "2"
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg16
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      POSTGRES_DB: postgres
+      CHATWOOT_DB_NAME: ${CHATWOOT_DB_NAME:-chatwoot_production}
+      CHATWOOT_DB_USER: ${CHATWOOT_DB_USER:-chatwoot_app}
+      CHATWOOT_DB_PASSWORD: ${CHATWOOT_DB_PASSWORD:?CHATWOOT_DB_PASSWORD is required}
+      AGENT_DB_NAME: ${POSTGRES_DB:-finops_agent}
+      AGENT_DB_USER: ${POSTGRES_USER:-agent_app}
+      AGENT_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - db_internal
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_SUPERUSER:-postgres} -d ${POSTGRES_DB:-finops_agent}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    mem_limit: 192m
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "128mb",
+        "--maxmemory-policy",
+        "noeviction",
+        "--requirepass",
+        "${REDIS_PASSWORD:?REDIS_PASSWORD is required}",
+      ]
+    volumes:
+      - redis_data:/data
+    networks:
+      - chatwoot_redis_internal
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  chatwoot-rails:
+    image: chatwoot/chatwoot:v4.21.0-ce
+    restart: unless-stopped
+    mem_limit: 1344m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *chatwoot-env
+      WEB_CONCURRENCY: "1"
+      RAILS_MAX_THREADS: "3"
+    ports:
+      - "127.0.0.1:${CHATWOOT_PORT:-3000}:3000"
+    volumes:
+      - chatwoot_storage:/app/storage
+    entrypoint: ["docker/entrypoints/rails.sh"]
+    command:
+      [
+        "sh",
+        "-c",
+        "bundle exec rails db:chatwoot_prepare && rm -f /app/tmp/pids/server.pid && exec bundle exec rails s -p 3000 -b 0.0.0.0",
+      ]
+    networks:
+      - db_internal
+      - chatwoot_redis_internal
+      - app_ingress
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "ruby -rnet/http -e \"exit(Net::HTTP.get_response(URI('http://127.0.0.1:3000/api')).code.to_i < 500 ? 0 : 1)\"",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 90s
+
+  chatwoot-sidekiq:
+    image: chatwoot/chatwoot:v4.21.0-ce
+    restart: unless-stopped
+    mem_limit: 896m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      chatwoot-rails:
+        condition: service_healthy
+    environment:
+      <<: *chatwoot-env
+      SIDEKIQ_CONCURRENCY: "2"
+    volumes:
+      - chatwoot_storage:/app/storage
+    entrypoint: ["docker/entrypoints/rails.sh"]
+    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+    networks:
+      - db_internal
+      - chatwoot_redis_internal
+      - app_ingress
+    healthcheck:
+      test: ["CMD-SHELL", "ps aux | grep -v grep | grep -q sidekiq"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  agent:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile
+    restart: unless-stopped
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-finops_agent}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agent_app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-finops_agent}
+    ports:
+      - "127.0.0.1:${AGENT_PORT:-8000}:8000"
+    networks:
+      - db_internal
+      - app_ingress
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+networks:
+  db_internal:
+    driver: bridge
+    internal: true
+  chatwoot_redis_internal:
+    driver: bridge
+    internal: true
+  app_ingress:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:
+  chatwoot_storage:

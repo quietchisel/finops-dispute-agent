@@ -3,6 +3,7 @@
 UV ?= uv
 COMPOSE ?= docker compose
 COMPOSE_FILE ?= infra/docker-compose.yml
+ENV_FILE ?= .env
 
 help:
 	@echo "finops-dispute-agent targets:"
@@ -41,13 +42,13 @@ eval:
 check: lint typecheck test
 
 up:
-	$(COMPOSE) -f $(COMPOSE_FILE) up -d --build
+	$(COMPOSE) -f $(COMPOSE_FILE) --env-file $(ENV_FILE) up -d --build
 
 up-observability:
-	$(COMPOSE) -f $(COMPOSE_FILE) --profile observability up -d --build
+	$(COMPOSE) -f $(COMPOSE_FILE) --env-file $(ENV_FILE) --profile observability up -d --build
 
 down:
-	$(COMPOSE) -f $(COMPOSE_FILE) down
+	$(COMPOSE) -f $(COMPOSE_FILE) --env-file $(ENV_FILE) down
 
 clean:
 	$(UV) run python -c "import shutil, pathlib; [shutil.rmtree(p, ignore_errors=True) for p in map(pathlib.Path, ['.pytest_cache', '.ruff_cache', '.mypy_cache', 'htmlcov', 'dist', 'build'])]"
