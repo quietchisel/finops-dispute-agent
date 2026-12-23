@@ -7,13 +7,14 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.12.22 /uv /uvx /bin/
 
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY README.md LICENSE ./
 COPY src ./src
-
-RUN uv venv /app/.venv \
-    && uv pip install --python /app/.venv/bin/python --no-cache .
+RUN uv sync --frozen --no-dev --no-editable
 
 FROM python:3.12-slim AS runtime
 
@@ -26,11 +27,11 @@ WORKDIR /app
 RUN groupadd --gid 10001 finops \
     && useradd --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin --no-create-home finops
 
-COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
-COPY --from=builder --chown=10001:10001 /app/src /app/src
+# Keep .venv owned by root:root so the non-root runtime user cannot tamper with installed code.
+COPY --from=builder /app/.venv /app/.venv
 
 USER 10001:10001
 
 EXPOSE 8000
 
-CMD ["uvicorn", "finops_agent.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "--factory", "finops_agent.api.app:create_app", "--host", "0.0.0.0", "--port", "8000"]
