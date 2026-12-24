@@ -64,3 +64,51 @@ To guarantee strict per-conversation serialization and block stale-worker ghost 
    - `uq_agent_jobs_active_conversation` is scoped to `(account_id, conversation_id) WHERE status = 'running'` and paired with 64-bit `pg_advisory_xact_lock(hashtextextended('finops:conv:<account_id>:<conversation_id>', 0))` so distinct Chatwoot accounts with identical conversation IDs never block each other.
    - `audit.agent_jobs` enforces both `delivery_id UNIQUE` and `UNIQUE (account_id, message_id, event_type)` to deduplicate replayed deliveries with fresh `X-Chatwoot-Delivery` headers, plus `CHECK (status <> 'running' OR (lease_owner IS NOT NULL AND lease_until IS NOT NULL))`.
 4. **Claim/Takeover-Scoped `fencing_epoch` & Non-Resurrecting Renewal**: `fencing_epoch` is incremented strictly on claim, expired-lease takeover, and poison-pill dead-letter transition—NOT on healthy heartbeat renewals—so workers retain a stable epoch across normal lease extensions. `renew_lease` requires `AND lease_until >= NOW()` alongside `lease_owner` and `fencing_epoch` to reject resurrection of already-expired leases.
+
+## Amendments (2026-12-25)
+
+Red-team reconciliation and YAGNI simplifications; prior text and the `2026-12-24` amendment above remain preserved as historical context, with superseded clauses explicitly noted below.
+
+### 1. Hybrid RAG Schema & Chinese FTS Contract (`P1-3`, `YAGNI #6`, `P2-3`)
+
+> **Supersedes**: `pg_trgm` in Decision §1 (`rag` schema row).
+
+- **Drop `pg_trgm`** from Hybrid RRF (ineffective for 2-character Chinese financial keywords such as `盗刷`、`拒付`、`挂失`、`冻结`).
+- **Locked `rag.policy_chunks` Schema**:
+  - `chunk_id TEXT PRIMARY KEY` (deterministic `{doc_id}:v{ver}:c{idx}`)
+  - `doc_id`, `policy_version`, `effective_from`, `effective_to`, `is_active BOOLEAN`
+  - `account_id BIGINT NULL` (`NULL` = global policy)
+  - `clearance_level SMALLINT`
+  - `content TEXT`, `tokenized_content TEXT`
+  - `tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', tokenized_content)) STORED`
+  - `embedding vector(1024)`
+- **Indexes**: HNSW (`vector_cosine_ops`) + GIN (`tsv`).
+- **Runtime Invariants**:
+  - `agent_app` holds `SELECT`-only grant on `rag.policy_chunks`; offline CLI/migrations ingest as admin.
+  - Every vector query MUST execute inside `async with conn.transaction():` setting `SET LOCAL hnsw.iterative_scan = relaxed_order;`.
+  - Preload Python `jieba` with the FinOps domain dictionary at startup via `asyncio.to_thread()` using a controlled cache path/budget so the 64 MB `/tmp` tmpfs is never exhausted.
+  - Bound cloud rerank (`gte-rerank-v2`) to a 3s timeout with Fail-Open fallback to RRF top-K.
+  - Map `PII:<TYPE>_<N>` tokens to generic Chinese domain nouns inside the RAG query builder before tokenization/embedding (never exposing plaintext PII).
+
+### 2. LangGraph Checkpoint Provisioning & Fencing (`P1-1`)
+
+> **Supersedes**: Any implicit runtime `AsyncPostgresSaver.setup()` usage; operationalizes Decision §3.2 checkpoint fencing.
+
+- Provision `langgraph.checkpoints`, `langgraph.checkpoint_blobs`, `langgraph.checkpoint_writes`, and `langgraph.checkpoint_migrations` (pre-seeded `v = 0..9`) via explicit admin SQL migration with `SET LOCAL search_path TO langgraph;` and non-`CONCURRENTLY` indexes.
+- Grant `agent_app` DML (`SELECT, INSERT, UPDATE, DELETE`) only; NEVER call `AsyncPostgresSaver.setup()` at runtime.
+- Wrap `AsyncPostgresSaver` in a lightweight `FencedAsyncPostgresSaver` whose `aput()` / `aput_writes()` verifies `(job_id, fencing_epoch)` against `audit.agent_jobs` (`status = 'running' AND lease_until >= NOW() FOR SHARE`), raising `FencingError` on lease/epoch loss.
+
+### 3. Role Ownership, `audit` Table Inventory & PII Lifecycle (`P0-1`, `P0-2`, `P1-4`, `C-03`, `C-10`, `C-11`, `YAGNI #1`)
+
+> **Supersedes**: Decision §1 `audit` table list (removes `tool_artifacts`), Decision §1 single-role `mock_core` phrasing (adds `mcp_core_app`), and the `2026-12-24` amendment clause enforcing unconditional `UNIQUE (account_id, message_id, event_type)` (replaced by nullable `message_id` with partial unique index `WHERE message_id IS NOT NULL`).
+
+- **Role Ownership (`mcp_core_app` + `agent_app`)**: Document `mcp_core_app` (`mock_core`-only, zero access to `audit`, `rag`, or `langgraph`) alongside the `agent_app` dual-pool boundary inside the MCP gateway (see [ADR-0002](0002-dual-mcp-gateway-and-credential-isolation.md)).
+- **`audit` Schema Inventory**:
+  - **Add**: `audit.hitl_proposals`, `audit.hitl_approvals`, and `audit.system_controls`.
+  - **Remove**: `audit.tool_artifacts` (cut via `YAGNI #1`; see [ADR-0004](0004-context-pointerization-and-cache-boundary.md)).
+  - **Retain**: `audit.agent_jobs`, `audit.audit_events`, `audit.pii_vault`, `audit.mcp_idempotency_ledger` (plus `audit.schema_migrations`).
+  - **Planned Additive `audit.agent_jobs` Extensions**: `job_kind`, nullable `message_id` with partial unique index on `(account_id, message_id, event_type) WHERE message_id IS NOT NULL`, `priority`, and `available_at` retry backoff (see [ADR-0003](0003-deterministic-l1-l3-hitl-and-anti-toctou.md)).
+- **PII Vault Lifecycle**:
+  - Default `PII_VAULT_TTL_HOURS >= 48` (strictly `>= APPROVAL_TIMEOUT_HOURS + 24`, validated in `Settings`).
+  - On pending HITL proposal creation, extend `audit.pii_vault.expires_at = GREATEST(expires_at, proposal.expires_at + INTERVAL '2 hours')`.
+  - Trigger `purge_session` + `adelete_thread` on `conversation_status_changed` (`status == "resolved"`) in addition to the scheduled TTL sweep.

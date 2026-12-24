@@ -45,3 +45,30 @@ Approval waits can span hours, during which an account may be frozen or modified
 
 - **Positive**: Eliminates duplicate payouts on resume replay, prevents TOCTOU race conditions during approval delays, and satisfies human-final-decision regulatory mandates.
 - **Trade-offs**: Adds one synchronous core-banking read immediately before write execution and slight latency for L2/L3 semantic verification—negligible compared to financial loss prevention.
+
+## Amendments (2026-12-25)
+
+Red-team reconciliation and YAGNI simplifications; the original decision above remains preserved as historical context, with superseded clauses explicitly noted below.
+
+### 1. Complete `interrupt()` -> `audit.hitl_proposals` -> `audit.agent_jobs` Resume/Expire Lifecycle (`P0-2`, `P1-6`, `C-01`, `C-02`)
+
+> **Supersedes**: Decision §2 `proposal_hash` key tuple (disambiguating `account_id` vs `core_account_id`) and implicit queue/resume wiring.
+
+- **Key Disambiguation in `proposal_hash`**: Explicitly distinguish `account_id` (Chatwoot tenant) from `core_account_id` (opaque bank account surrogate from `mock_core`) inside `proposal_hash`.
+- **Proposal & Approval Tables**: Define `audit.hitl_proposals` and `audit.hitl_approvals(proposal_id, operator_id)` with `UNIQUE (proposal_id, operator_id)` enforcing L3 four-eyes distinct-operator control.
+- **`audit.agent_jobs` Extensions**:
+  - `job_kind IN ('chatwoot_message', 'approval_resume', 'approval_expire')`
+  - Nullable `message_id` with partial unique index `WHERE message_id IS NOT NULL` (on `(account_id, message_id, event_type)`)
+  - `priority SMALLINT DEFAULT 10` (`0` for `approval_resume` / `approval_expire`)
+- **Paused-Thread Policy & Crash Recovery**: Defer `chatwoot_message` dequeue while a `pending` proposal exists for that thread (while still allowing `priority = 0` resume/expire jobs). On post-interrupt crash recovery, perform an `await graph.aget_state(config)` idempotency check before resuming or re-issuing actions.
+- **Serialized State Transitions**: Serialize operator approvals and 24h watchdog scans with `SELECT ... FOR UPDATE` on `audit.hitl_proposals`, atomically enqueueing a `priority = 0` resume/expire job only on the exact transition into `approved`, `rejected`, or `expired` so expired threads cleanly reach `END`.
+
+### 2. Circuit Breakers, Topology & YAGNI Simplifications (`P0-3`, `P1-5`, `C-06`, `C-09`, `YAGNI #3`, `YAGNI #4`, `YAGNI #7`)
+
+> **Supersedes**: Decision §3.2 (post-approval LangGraph `CoreBankingAdapter` access), Decision §4 `compact_failures >= 3`, Decision §4 `recursion_limit=12` / retrieval subgraph `recursion_limit=6`, and Decision §4 runtime L2/L3 synchronous semantic verifier.
+
+- **No Direct `CoreBankingAdapter` in Graph Nodes (`P0-3`, `P1-5`, `C-06`)**: Remove direct `CoreBankingAdapter` access from post-approval LangGraph nodes; atomic anti-TOCTOU and HITL verification execute server-side inside `/internal/mcp/write` (see [ADR-0002](0002-dual-mcp-gateway-and-credential-isolation.md)).
+- **Raised Recursion Limit (`C-09`)**: Raise main-graph `recursion_limit` to `24`, enforcing explicit per-stage counters (e.g., `max_investigate_turns=4`, `structured_retries=3`) strictly below the safety net.
+- **Delete Dead Compaction Breaker (`YAGNI #3`)**: Remove the unused `compact_failures >= 3` counter.
+- **Remove Runtime Semantic Verifier (`YAGNI #4`)**: Remove the runtime L2/L3 synchronous LLM semantic verifier. Keep deterministic `FIN-OUT-01`..`05` and GB 45438-2025 checks synchronous; move LLM-as-judge semantic evaluation to offline `evals/`.
+- **Fold Retrieval Subgraph (`YAGNI #7`)**: Fold the nested retrieval subgraph into a bounded `investigate` node in the main graph bound exclusively to `/internal/mcp/read` tools. Write tools under `/internal/mcp/write` are never bound to any LLM node.

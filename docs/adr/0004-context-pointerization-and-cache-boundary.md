@@ -36,3 +36,31 @@ Primary routing uses `DeepSeek-V4.1-Flash` with DashScope `Qwen4-Max` fallback v
 
 - **Positive**: Bounds PostgreSQL checkpoint growth, eliminates financial-figure summarization hallucinations, and sustains high implicit prefix-cache hit rates without false cold-start alerts.
 - **Trade-offs**: Adds a lightweight `audit.tool_artifacts` table and explicit phase-reset orchestration, keeping prompt complexity minimal while maximizing determinism and FinOps efficiency.
+
+## Amendments (2026-12-25)
+
+Red-team reconciliation and YAGNI simplifications; the original decision above remains preserved as historical context, with superseded clauses explicitly noted below.
+
+### 1. Cut Pointerization & Angle-Bracket Tags (`YAGNI #1`, `P0-4`, `C-10`)
+
+> **Supersedes**: Decision §1 items 2–3 (`audit.tool_artifacts` PG16 offloading, `<persisted-output>` pointer handle, 1.5 KB preview, `query_artifact`, and `artifact_decisions` freeze-on-pass). Decision §1 item 1 (empty-output placeholder) remains in effect.
+
+- **Remove for v1**: Cut `audit.tool_artifacts`, `query_artifact`, freeze-on-pass `artifact_decisions`, and `<persisted-output>` tags, eliminating cross-tenant `tool_call_id` collision risk and angle-bracket policy drift.
+- **Replacement**: Enforce strict Pydantic pagination limits on first-party MCP tools (`limit <= 20` transactions, `top_k <= 5` chunks) paired with a deterministic 10K-char truncation guard setting `truncated: true`.
+
+### 2. Simplify Prefix-Cache Governance & Fix Provider Usage Parsing (`YAGNI #2`, `P2-1`)
+
+> **Supersedes**: Decision §3 stateful runtime cold-start-exempt drift sentinel and field-level Langfuse diff alerter. Static-before-dynamic layout, frozen `YYYY-MM-DD` headers, and banning proprietary `cache_control`/`cache_edits` headers remain in effect.
+
+- **Remove**: Drop the stateful runtime prefix-cache drift sentinel (`blake2b` pre-call hash tracker) and field-level Langfuse diff alerter.
+- **Retain & Fix**:
+  - Keep static-before-dynamic prompt layout, frozen `YYYY-MM-DD` header, and CI byte-identical prefix determinism unit tests.
+  - Log `cache_read_tokens` passively, normalized from `usage_metadata.input_token_details.cache_read` with fallback to `response_metadata.token_usage.prompt_cache_hit_tokens`.
+  - Treat `(provider, model)` switches as cache reset boundaries.
+
+### 3. Langfuse 5.3.0 Explicit PII Masking Callables (`P2-2`)
+
+> **Refines**: Decision §3 `langfuse 5.3.0` `mask_otel_spans` requirement.
+
+- When `LANGFUSE_MASK_OTEL_SPANS=true`, wire a deterministic `PIIRedactor`-backed `MaskOtelSpansFunction` plus the SDK `mask` callable into `Langfuse.__init__`.
+- Fail closed at startup if `LANGFUSE_MASK_OTEL_SPANS` is disabled when `APP_ENV=production`.
