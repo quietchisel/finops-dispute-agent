@@ -16,6 +16,11 @@ from finops_agent.api.health import EXPECTED_SCHEMAS, DatabaseHealth, probe_data
 from finops_agent.config import Settings
 
 
+def _unit_settings(**overrides: Any) -> Settings:
+    kwargs: dict[str, Any] = {"_env_file": None, **overrides}
+    return Settings(**kwargs)
+
+
 @pytest.mark.asyncio
 async def test_healthz_returns_200_when_database_is_reachable() -> None:
     async def ok_probe() -> DatabaseHealth:
@@ -26,7 +31,7 @@ async def test_healthz_returns_200_when_database_is_reachable() -> None:
         )
 
     app = create_app(
-        settings=Settings(
+        settings=_unit_settings(
             APP_ENV="test",
             DATABASE_URL=SecretStr("postgresql://agent_app@localhost/finops_agent"),
         ),
@@ -58,7 +63,7 @@ async def test_healthz_returns_503_when_required_schemas_are_missing() -> None:
         )
 
     app = create_app(
-        settings=Settings(
+        settings=_unit_settings(
             APP_ENV="test",
             DATABASE_URL=SecretStr("postgresql://agent_app@localhost/finops_agent"),
         ),
@@ -82,7 +87,7 @@ async def test_healthz_returns_503_when_database_is_unreachable() -> None:
         return DatabaseHealth(connected=False, error="database_unreachable")
 
     app = create_app(
-        settings=Settings(
+        settings=_unit_settings(
             APP_ENV="test",
             DATABASE_URL=SecretStr("postgresql://agent_app@localhost/finops_agent"),
         ),
@@ -105,7 +110,7 @@ async def test_healthz_returns_503_when_database_times_out() -> None:
         return DatabaseHealth(connected=False, error="database_timeout")
 
     app = create_app(
-        settings=Settings(
+        settings=_unit_settings(
             APP_ENV="test",
             DATABASE_URL=SecretStr("postgresql://agent_app@localhost/finops_agent"),
         ),
@@ -169,7 +174,7 @@ async def test_probe_database_handles_unreachable_endpoint_without_leaking_passw
 
 def test_settings_builds_conninfo_with_special_character_password_and_masks_secret() -> None:
     special_password = "p@ss:w/rd?a#b%c'd"
-    settings = Settings(
+    settings = _unit_settings(
         APP_ENV="test",
         DATABASE_URL=SecretStr(""),
         POSTGRES_HOST="127.0.0.1",

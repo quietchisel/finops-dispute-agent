@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from psycopg.conninfo import make_conninfo
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,6 +33,56 @@ class Settings(BaseSettings):
         le=30,
         alias="DB_CONNECT_TIMEOUT_SECONDS",
     )
+    pii_vault_fernet_key: SecretStr | None = Field(
+        default=None,
+        alias="PII_VAULT_FERNET_KEY",
+    )
+    pii_vault_ttl_hours: int = Field(
+        default=24,
+        ge=1,
+        le=24 * 30,
+        alias="PII_VAULT_TTL_HOURS",
+    )
+    chatwoot_webhook_secret: SecretStr | None = Field(
+        default=None,
+        alias="CHATWOOT_WEBHOOK_SECRET",
+    )
+    chatwoot_webhook_max_skew_seconds: int = Field(
+        default=300,
+        ge=1,
+        le=3600,
+        alias="CHATWOOT_WEBHOOK_MAX_SKEW_SECONDS",
+    )
+    agent_service_user_id: int | None = Field(
+        default=None,
+        ge=1,
+        alias="AGENT_SERVICE_USER_ID",
+    )
+    webhook_max_body_bytes: int = Field(
+        default=262_144,
+        ge=1024,
+        le=10_485_760,
+        alias="WEBHOOK_MAX_BODY_BYTES",
+    )
+    worker_lease_seconds: int = Field(
+        default=90,
+        ge=1,
+        le=3600,
+        alias="WORKER_LEASE_SECONDS",
+    )
+    worker_heartbeat_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=1800,
+        alias="WORKER_HEARTBEAT_SECONDS",
+    )
+
+    @field_validator("agent_service_user_id", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     def build_db_conninfo(self) -> str:
         """Return a PostgreSQL conninfo string safely handling special characters in passwords."""

@@ -30,6 +30,10 @@ RUN groupadd --gid 10001 finops \
 # Keep .venv owned by root:root so the non-root runtime user cannot tamper with installed code.
 COPY --from=builder /app/.venv /app/.venv
 
+# Bundle SQL migrations read-only (0555 dir / 0444 files) so agent-migrate runs without host bind mounts.
+COPY --chmod=0555 infra/postgres/migrations /app/migrations
+RUN chmod 0555 /app/migrations && chmod 0444 /app/migrations/*.sql
+
 USER 10001:10001
 
 EXPOSE 8000

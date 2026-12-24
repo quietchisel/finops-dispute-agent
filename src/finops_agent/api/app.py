@@ -1,4 +1,4 @@
-"""Minimal FastAPI application factory exposing /healthz."""
+"""FastAPI application factory exposing /healthz and Chatwoot webhook intake."""
 
 from __future__ import annotations
 
@@ -18,14 +18,21 @@ from finops_agent.api.health import (
     probe_database,
     probe_database_pool,
 )
+from finops_agent.api.webhooks import (
+    ClockFn,
+    WebhookIntakeHandler,
+    create_chatwoot_webhook_router,
+)
 from finops_agent.config import Settings
 
 
 def create_app(
     settings: Settings | None = None,
     db_probe: DatabaseProbe | None = None,
+    webhook_intake_handler: WebhookIntakeHandler | None = None,
+    clock: ClockFn | None = None,
 ) -> FastAPI:
-    """Build the FastAPI application with a pooled, bounded live DB health probe."""
+    """Build the FastAPI application with pooled DB health probe and Chatwoot webhook intake."""
     resolved_settings = settings or Settings()
     conninfo = resolved_settings.build_db_conninfo()
     pool_holder: list[AsyncConnectionPool[Any]] = []
@@ -36,7 +43,7 @@ def create_app(
             pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
                 conninfo=conninfo,
                 min_size=0,
-                max_size=4,
+                max_size=10,
                 open=False,
                 kwargs={"connect_timeout": resolved_settings.db_connect_timeout_seconds},
             )
@@ -91,5 +98,15 @@ def create_app(
         )
         http_status = status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE
         return JSONResponse(status_code=http_status, content=payload.model_dump())
+
+    application.include_router(
+        create_chatwoot_webhook_router(
+            settings=resolved_settings,
+            pool_holder=pool_holder,
+            conninfo=conninfo,
+            intake_handler=webhook_intake_handler,
+            clock=clock,
+        )
+    )
 
     return application
