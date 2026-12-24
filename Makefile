@@ -1,4 +1,4 @@
-.PHONY: help sync lint format typecheck test eval check up up-observability down clean
+.PHONY: help sync lint format typecheck test eval check up down clean
 
 UV ?= uv
 COMPOSE ?= docker compose
@@ -15,7 +15,6 @@ help:
 	@echo "  make eval              Run golden-set and red-team compliance evals"
 	@echo "  make check             Run lint + typecheck + test"
 	@echo "  make up                Start local Chatwoot + PG16 + Agent stack"
-	@echo "  make up-observability  Start stack with optional self-hosted Langfuse profile"
 	@echo "  make down              Stop and remove local Compose containers"
 	@echo "  make clean             Remove local caches and build artifacts"
 
@@ -44,8 +43,7 @@ check: lint typecheck test
 up:
 	$(COMPOSE) -f $(COMPOSE_FILE) --env-file $(ENV_FILE) up -d --build
 
-up-observability:
-	$(COMPOSE) -f $(COMPOSE_FILE) --env-file $(ENV_FILE) --profile observability up -d --build
+# up-observability removed: infra/docker-compose.yml defines no observability profile.
 
 down:
 	$(COMPOSE) -f $(COMPOSE_FILE) --env-file $(ENV_FILE) down
