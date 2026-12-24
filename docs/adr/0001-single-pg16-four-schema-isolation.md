@@ -15,13 +15,13 @@
 Standardize on **`pgvector/pgvector:0.8.7-pg16`** (`DEC-07`) hosting two separate databases with least-privilege roles:
 
 - `chatwoot_production` owned by `chatwoot_app`.
-- `finops_agent` owned by `agent_app`, explicitly revoked from `CONNECT` on `chatwoot_production`.
+- `finops_agent` owned by `postgres`, with least-privilege application role `agent_app` granted `CONNECT`/`TEMP` only and explicitly revoked from `CONNECT` on `chatwoot_production`.
 
 Inside `finops_agent`, enforce four logical schemas:
 
 | Schema | Contents | Key Constraints |
 | :--- | :--- | :--- |
-| `langgraph` | `AsyncPostgresSaver 3.3.0` checkpoints | Holds pointers and `<PII:...>` tokens only; never raw PII |
+| `langgraph` | `AsyncPostgresSaver 3.3.0` checkpoints | Holds pointers and `PII:<TYPE>_<N>` tokens only; never raw PII |
 | `rag` | `policy_chunks` (vectors, `jieba` tokens, `pg_trgm`, `clearance_level`) | Pre-filter ACL (`clearance_level <= $role`); every query sets `SET LOCAL hnsw.iterative_scan = relaxed_order;` to prevent filtered HNSW starvation |
 | `audit` | `agent_jobs`, `audit_events`, `pii_vault`, `tool_artifacts`, `mcp_idempotency_ledger` | Synchronous transactional writes; `pii_vault` uses Fernet encryption and is physically purged on ticket closure/expiry alongside `adelete_thread` |
 | `mock_core` | Simulated accounts, transactions, and dispute ledgers | Accessible only via `CoreBankingAdapter` inside the MCP gateway |
@@ -53,3 +53,14 @@ To guarantee strict per-conversation serialization and block stale-worker ghost 
 
 - **Positive**: Zero extra infrastructure services; atomic ACID guarantees across queueing, idempotency, and audit trails; smooth future upgrade path to `pgvector:1.0.0-pg16`.
 - **Trade-offs**: Polling/NOTIFY throughput is bounded by PostgreSQL IOPS, which is well above target enterprise dispute volume; high-throughput deployments can later separate `finops_agent` onto a dedicated PG cluster without schema redesign.
+
+## Amendments
+
+### 2026-12-24 — Multi-Account Queue Scoping, Token Format, Ownership & Fencing Clarification
+
+1. **Database & Schema Ownership**: `finops_agent`, all four logical schemas (`langgraph`, `rag`, `audit`, `mock_core`), and all DDL objects created by `audit.schema_migrations` remain owned by `postgres`. Runtime role `agent_app` holds `CONNECT`/`TEMP` plus asymmetric table-level DML grants only (never DDL ownership or `TRUNCATE`).
+2. **Angle-Bracket-Free PII Placeholders**: Redacted tokens in `langgraph` checkpoints, `audit.agent_jobs`, and `audit.pii_vault` standardize on `PII:<TYPE>_<N>` (e.g., `PII:ID_CARD_1`) instead of `<PII:...>` so Markdown/HTML sanitizers never strip placeholders.
+3. **Multi-Account Serialization, Dedup & Lease Invariant**:
+   - `uq_agent_jobs_active_conversation` is scoped to `(account_id, conversation_id) WHERE status = 'running'` and paired with 64-bit `pg_advisory_xact_lock(hashtextextended('finops:conv:<account_id>:<conversation_id>', 0))` so distinct Chatwoot accounts with identical conversation IDs never block each other.
+   - `audit.agent_jobs` enforces both `delivery_id UNIQUE` and `UNIQUE (account_id, message_id, event_type)` to deduplicate replayed deliveries with fresh `X-Chatwoot-Delivery` headers, plus `CHECK (status <> 'running' OR (lease_owner IS NOT NULL AND lease_until IS NOT NULL))`.
+4. **Claim/Takeover-Scoped `fencing_epoch` & Non-Resurrecting Renewal**: `fencing_epoch` is incremented strictly on claim, expired-lease takeover, and poison-pill dead-letter transition—NOT on healthy heartbeat renewals—so workers retain a stable epoch across normal lease extensions. `renew_lease` requires `AND lease_until >= NOW()` alongside `lease_owner` and `fencing_epoch` to reject resurrection of already-expired leases.

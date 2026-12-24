@@ -79,6 +79,14 @@ jobs:
           bash -n infra/postgres/init/01-init-databases-and-schemas.sh
           docker compose -f infra/docker-compose.yml --env-file .env.example config -q
 
+      - name: Smoke-test read-only non-root migration image
+        run: |
+          docker build -f infra/Dockerfile -t finops-agent:ci-smoke .
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+            finops-agent:ci-smoke \
+            python -c "import os, pathlib; assert os.getuid() == 10001; p = pathlib.Path('/app/migrations/0001_audit_core_and_pii_vault.sql'); data = p.read_text(encoding='utf-8'); assert 'audit.agent_jobs' in data; print(f'OK uid={os.getuid()} bytes={len(data)}')"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -121,6 +129,8 @@ jobs:
       POSTGRES_HOST: 127.0.0.1
       POSTGRES_PORT: "5432"
       POSTGRES_DB: finops_agent
+      POSTGRES_SUPERUSER: postgres
+      POSTGRES_SUPERUSER_PASSWORD: ci_superuser_password
       POSTGRES_USER: agent_app
       POSTGRES_PASSWORD: ci_agent_ephemeral_password
       CHATWOOT_DB_NAME: chatwoot_production
@@ -160,6 +170,18 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --all-groups
+
+      - name: Run SQL migrations twice consecutively (idempotency gate)
+        env:
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: finops_agent
+          POSTGRES_SUPERUSER: postgres
+          POSTGRES_SUPERUSER_PASSWORD: ci_superuser_password
+          DB_CONNECT_TIMEOUT_SECONDS: "5"
+        run: |
+          uv run --no-sync python -m finops_agent.db.migrate
+          uv run --no-sync python -m finops_agent.db.migrate
 
       - name: Run unit and real PG16 integration tests
         run: uv run --no-sync pytest -v

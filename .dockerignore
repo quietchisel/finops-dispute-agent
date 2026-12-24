@@ -16,7 +16,11 @@ dist
 build
 tests
 docs
-infra
+infra/*
+!infra/postgres
+infra/postgres/*
+!infra/postgres/migrations
+!infra/postgres/migrations/*.sql
 evals
 scripts
 **/__pycache__

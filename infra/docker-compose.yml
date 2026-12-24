@@ -172,6 +172,34 @@ services:
       retries: 10
       start_period: 30s
 
+  agent-migrate:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile
+    restart: "no"
+    mem_limit: 256m
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-finops_agent}
+      POSTGRES_SUPERUSER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_SUPERUSER_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-5}
+      MIGRATIONS_DIR: /app/migrations
+    command: ["python", "-m", "finops_agent.db.migrate"]
+    networks:
+      - db_internal
+
   agent:
     build:
       context: ..
@@ -188,6 +216,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      agent-migrate:
+        condition: service_completed_successfully
     environment:
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -197,6 +227,11 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-agent_app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-2}
+      PII_VAULT_FERNET_KEY: ${PII_VAULT_FERNET_KEY:-}
+      PII_VAULT_TTL_HOURS: ${PII_VAULT_TTL_HOURS:-24}
+      CHATWOOT_WEBHOOK_SECRET: ${CHATWOOT_WEBHOOK_SECRET:-}
+      CHATWOOT_WEBHOOK_MAX_SKEW_SECONDS: ${CHATWOOT_WEBHOOK_MAX_SKEW_SECONDS:-300}
+      AGENT_SERVICE_USER_ID: ${AGENT_SERVICE_USER_ID:-}
     ports:
       - "127.0.0.1:${AGENT_PORT:-8000}:8000"
     networks:
