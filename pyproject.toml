@@ -12,6 +12,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     # --- Web & Strongly Typed Contracts ---
     "fastapi>=0.168.3,<0.169.0",
+    "httpx>=0.28.0",
     "uvicorn[standard]>=0.34.0",
     "pydantic>=2.14.4,<3.0.0",
     "pydantic-settings>=2.7.0",
@@ -37,7 +38,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.0",
     "pyright>=1.1.390",
     "pytest>=8.3.4",
     "pytest-asyncio>=0.25.0",
