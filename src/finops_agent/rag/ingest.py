@@ -8,6 +8,7 @@ deadlock-safe sorted transactional upserts, and a CLI entry point.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import logging
@@ -20,16 +21,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+import httpx
 import psycopg
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from finops_agent.config import Settings
 from finops_agent.db.migrate import MigrationConfigError, MigrationSettings
 from finops_agent.rag.tokenizer import DEFAULT_JIEBA_CACHE_FILE, FinOpsTokenizer
+from finops_agent.rag.vectors import (
+    DEFAULT_EMBEDDING_DIMENSIONS,
+    format_vector_literal,
+    validate_embedding,
+)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_EMBEDDING_DIMENSIONS = 1024
+DEFAULT_LIVE_MAX_CHUNKS = 50
+_LIVE_EMBEDDING_BATCH_SIZE = 10
 
 _UPSERT_POLICY_CHUNK_SQL = """
 INSERT INTO rag.policy_chunks (
@@ -67,40 +75,6 @@ RETURNING (xmax = 0) AS inserted
 def format_chunk_id(doc_id: str, policy_version: str, chunk_index: int) -> str:
     """Format the canonical deterministic ``rag.policy_chunks.chunk_id``."""
     return f"{doc_id}:v{policy_version}:c{chunk_index}"
-
-
-def validate_embedding(
-    embedding: Sequence[float],
-    *,
-    expected_dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
-) -> list[float]:
-    """Validate embedding length and ensure every component is a finite float."""
-    if expected_dimensions <= 0:
-        raise ValueError("expected_dimensions must be a positive integer.")
-    if len(embedding) != expected_dimensions:
-        raise ValueError(
-            f"Embedding dimension mismatch: expected {expected_dimensions}, got {len(embedding)}."
-        )
-
-    validated: list[float] = []
-    for idx, value in enumerate(embedding):
-        if isinstance(value, bool):
-            raise ValueError(f"Embedding element at index {idx} must be float, not bool.")
-        as_float = float(value)
-        if not math.isfinite(as_float):
-            raise ValueError(f"Embedding element at index {idx} is non-finite: {value!r}.")
-        validated.append(as_float)
-    return validated
-
-
-def format_vector_literal(
-    embedding: Sequence[float],
-    *,
-    expected_dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
-) -> str:
-    """Format a validated embedding into a PostgreSQL ``vector`` text literal."""
-    validated = validate_embedding(embedding, expected_dimensions=expected_dimensions)
-    return "[" + ",".join(f"{val:.8f}" for val in validated) + "]"
 
 
 class PolicyDocumentRecord(BaseModel):
@@ -296,6 +270,7 @@ def prepare_policy_chunks(
     tokenizer: FinOpsTokenizer,
     embedder: EmbeddingProvider,
     expected_dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
+    embed_raw_content: bool = False,
 ) -> list[PreparedPolicyChunk]:
     """Tokenize, embed, validate, and sort policy records by ``chunk_id`` ascending."""
     if not records:
@@ -316,7 +291,8 @@ def prepare_policy_chunks(
             raise ValueError(f"Chunk '{rec.chunk_id}' produced empty tokenized_content.")
         tokenized_texts.append(tokenized)
 
-    embeddings = embedder.embed_texts(tokenized_texts)
+    embed_inputs = [rec.content for rec in sorted_records] if embed_raw_content else tokenized_texts
+    embeddings = embedder.embed_texts(embed_inputs)
     if len(embeddings) != len(sorted_records):
         raise ValueError(
             f"Embedder returned {len(embeddings)} vectors for {len(sorted_records)} chunks."
@@ -423,7 +399,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("dry-run", "stub", "live"),
         default="dry-run",
-        help="Ingestion mode: dry-run (validate/tokenize only) or stub (deterministic hash DB upsert).",
+        help=(
+            "Ingestion mode: dry-run (validate/tokenize only), stub (deterministic hash DB "
+            "upsert), or live (opt-in DashScope cloud embeddings guarded by --max-chunks)."
+        ),
     )
     parser.add_argument(
         "--dimensions",
@@ -432,12 +411,53 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Expected embedding vector dimensions (default: {DEFAULT_EMBEDDING_DIMENSIONS}).",
     )
     parser.add_argument(
+        "--max-chunks",
+        type=int,
+        default=DEFAULT_LIVE_MAX_CHUNKS,
+        help=(
+            "Spend safety cap for --mode live: refuse ingestion if corpus exceeds this count "
+            f"unless explicitly overridden (default: {DEFAULT_LIVE_MAX_CHUNKS})."
+        ),
+    )
+    parser.add_argument(
         "--cache-file",
         type=str,
         default=None,
         help=f"Optional jieba cache file path (default from Settings: {DEFAULT_JIEBA_CACHE_FILE}).",
     )
     return parser
+
+
+class _SyncLiveDashScopeEmbedder:
+    """Bounded batch synchronous adapter over ``DashScopeEmbeddingClient`` for admin CLI."""
+
+    def __init__(self, *, settings: Settings, dimensions: int) -> None:
+        self._settings = settings
+        self._dimensions = dimensions
+
+    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+
+        from finops_agent.rag.clients import DashScopeEmbeddingClient
+
+        async def _run() -> list[list[float]]:
+            all_vectors: list[list[float]] = []
+            async with httpx.AsyncClient() as http_client:
+                client = DashScopeEmbeddingClient(
+                    http_client=http_client,
+                    base_url=self._settings.embedding_base_url,
+                    model=self._settings.embedding_model,
+                    api_key=self._settings.embedding_api_key,
+                    dimensions=self._dimensions,
+                )
+                for start in range(0, len(texts), _LIVE_EMBEDDING_BATCH_SIZE):
+                    batch = list(texts[start : start + _LIVE_EMBEDDING_BATCH_SIZE])
+                    vectors = await client.embed_texts(batch)
+                    all_vectors.extend(vectors)
+            return all_vectors
+
+        return asyncio.run(_run())
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -449,16 +469,79 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.mode == "live":
-        logger.error(
-            "Mode 'live' is not available in Wave A (cloud DashScope embedding client is "
-            "deferred to Wave B). Use '--mode dry-run' or '--mode stub'."
-        )
+    if args.max_chunks <= 0:
+        logger.error("--max-chunks must be a positive integer.")
         return 2
 
+    settings = Settings()
+
     try:
-        cache_file = args.cache_file or Settings().jieba_cache_file
+        cache_file = args.cache_file or settings.jieba_cache_file
         records = load_policy_corpus(args.corpus)
+    except (OSError, ValueError) as exc:
+        logger.error("Corpus loading failed: %s", exc)
+        return 1
+
+    if args.mode == "live":
+        from finops_agent.rag.clients import (
+            CircuitOpenError,
+            EmbeddingUnavailableError,
+            is_placeholder_or_missing_api_key,
+        )
+
+        if is_placeholder_or_missing_api_key(settings.embedding_api_key):
+            logger.error(
+                "Refusing '--mode live': EMBEDDING_API_KEY is missing or a placeholder value."
+            )
+            return 2
+        if len(records) > args.max_chunks:
+            logger.error(
+                "Refusing '--mode live': corpus has %d chunks, exceeding --max-chunks=%d safety cap.",
+                len(records),
+                args.max_chunks,
+            )
+            return 2
+
+        try:
+            tokenizer = FinOpsTokenizer(cache_file=cache_file)
+            live_embedder = _SyncLiveDashScopeEmbedder(
+                settings=settings,
+                dimensions=args.dimensions,
+            )
+            prepared = prepare_policy_chunks(
+                records,
+                tokenizer=tokenizer,
+                embedder=live_embedder,
+                expected_dimensions=args.dimensions,
+                embed_raw_content=True,
+            )
+            conninfo = MigrationSettings().build_conninfo()
+            with psycopg.connect(conninfo, autocommit=False) as conn:
+                result = ingest_policy_chunks(
+                    conn,
+                    prepared,
+                    expected_dimensions=args.dimensions,
+                )
+        except (
+            CircuitOpenError,
+            EmbeddingUnavailableError,
+            MigrationConfigError,
+            OSError,
+            psycopg.Error,
+            ValueError,
+        ) as exc:
+            logger.error("Live ingestion failed: %s", exc)
+            return 1
+
+        logger.info(
+            "Live ingestion complete: total=%d, inserted=%d, updated=%d",
+            result.total,
+            result.inserted,
+            result.updated,
+        )
+        return 0
+
+    try:
         tokenizer = FinOpsTokenizer(cache_file=cache_file)
         embedder = DeterministicHashEmbedder(dimensions=args.dimensions)
         prepared = prepare_policy_chunks(
