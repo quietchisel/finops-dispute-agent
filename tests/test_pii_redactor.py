@@ -341,3 +341,18 @@ def test_redactor_ascii_known_names_word_boundaries_and_placeholder_pattern() ->
     sample = "tel_PII:PHONE_1 and _PII:ID_CARD_1_ and PII:PHONE_10 and XPII:PHONE_1"
     found = PLACEHOLDER_PATTERN.findall(sample)
     assert found == ["PII:PHONE_1", "PII:ID_CARD_1", "PII:PHONE_10"]
+
+
+def test_redactor_does_not_false_positive_on_financial_domain_phrases() -> None:
+    redactor = PIIRedactor()
+    phrases = (
+        f"信用卡发生疑似盗刷和非本人交易{FW_COMMA}72小时内如何办理紧急挂失\uff1f",
+        f"华东零售银行联名卡白金客户报告盗刷{FW_COMMA}是否享受2小时内专属坐席回呼\uff1f",
+        f"经核对确认存在重复入账{FW_COMMA}无需持卡人重复提交纸质声明。",
+        "经核实属于非本人交易产生的违约金、超限费可申请豁免。",
+        f"若最终裁定为本人正常消费{FW_COMMA}则恢复计息并按原始记账日补算。",
+    )
+    for phrase in phrases:
+        result = redactor.redact(phrase)
+        assert result.matches_count == 0, f"Unexpected match in {phrase!r}: {result.redacted_text}"
+        assert result.redacted_text == phrase

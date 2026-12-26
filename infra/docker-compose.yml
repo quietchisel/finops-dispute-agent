@@ -232,6 +232,15 @@ services:
       CHATWOOT_WEBHOOK_SECRET: ${CHATWOOT_WEBHOOK_SECRET:-}
       CHATWOOT_WEBHOOK_MAX_SKEW_SECONDS: ${CHATWOOT_WEBHOOK_MAX_SKEW_SECONDS:-300}
       AGENT_SERVICE_USER_ID: ${AGENT_SERVICE_USER_ID:-}
+      PGVECTOR_ITERATIVE_SCAN: ${PGVECTOR_ITERATIVE_SCAN:-relaxed_order}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-v3}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1024}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}
+      RERANK_MODEL: ${RERANK_MODEL:-gte-rerank-v2}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      JIEBA_CACHE_FILE: ${JIEBA_CACHE_FILE:-/app/jieba.cache}
     ports:
       - "127.0.0.1:${AGENT_PORT:-8000}:8000"
     networks:

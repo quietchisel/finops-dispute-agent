@@ -32,7 +32,7 @@ jobs:
 
           # Blocks internal drafting jargon and process markers in code/tests
           pattern = re.compile(
-              r"Wave\x20A|\u6ce2\u6b21|PR\x20#\d+|\u9762\u8bd5",
+              r"Wave\x20[A-Z]|\u6ce2\u6b21|PR\x20#\d+|\u9762\u8bd5",
               re.IGNORECASE,
           )
           roots = [pathlib.Path("src"), pathlib.Path("tests")]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from psycopg.conninfo import make_conninfo
 from pydantic import Field, SecretStr, field_validator
@@ -75,6 +75,44 @@ class Settings(BaseSettings):
         ge=1,
         le=1800,
         alias="WORKER_HEARTBEAT_SECONDS",
+    )
+    pgvector_iterative_scan: Literal["relaxed_order", "strict_order"] = Field(
+        default="relaxed_order",
+        alias="PGVECTOR_ITERATIVE_SCAN",
+    )
+    embedding_base_url: str = Field(
+        default="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        alias="EMBEDDING_BASE_URL",
+    )
+    embedding_model: str = Field(
+        default="text-embedding-v3",
+        alias="EMBEDDING_MODEL",
+    )
+    embedding_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        alias="EMBEDDING_API_KEY",
+    )
+    embedding_dimensions: int = Field(
+        default=1024,
+        ge=1,
+        le=4096,
+        alias="EMBEDDING_DIMENSIONS",
+    )
+    rerank_base_url: str = Field(
+        default="https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+        alias="RERANK_BASE_URL",
+    )
+    rerank_model: str = Field(
+        default="gte-rerank-v2",
+        alias="RERANK_MODEL",
+    )
+    rerank_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        alias="RERANK_API_KEY",
+    )
+    jieba_cache_file: str = Field(
+        default="/tmp/finops_jieba/finops_jieba.cache",  # noqa: S108 - private 0o700 cache subdir
+        alias="JIEBA_CACHE_FILE",
     )
 
     @field_validator("agent_service_user_id", mode="before")

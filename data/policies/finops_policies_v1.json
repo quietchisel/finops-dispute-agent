@@ -1,0 +1,167 @@
+[
+  {
+    "doc_id": "FINOPS-POL-001",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2025-01-01T00:00:00Z",
+    "effective_to": "2025-12-31T23:59:59Z",
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "【已废止历史版本 v1】信用卡盗刷争议受理时限为交易发生后48小时内，持卡人须先前往线下网点办理书面挂失并提交纸质报案回执，方可发起拒付流程。"
+  },
+  {
+    "doc_id": "FINOPS-POL-001",
+    "policy_version": "2",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "信用卡盗刷及非本人交易应急处置规范：持卡人报告疑似盗刷后，客服或智能体应立即核验交易时间与商户渠道，在72小时黄金窗口内优先引导办理紧急挂失与账户临时冻结，阻断后续异常交易。"
+  },
+  {
+    "doc_id": "FINOPS-POL-001",
+    "policy_version": "2",
+    "chunk_index": 1,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "信用卡盗刷拒付受理规则：完成卡片挂失与临时冻结后，对于经核实属于无卡盗刷或境外非本人交易的争议款项，可发起银联或国际卡组织拒付及退单流程，受理周期一般为15至45个工作日，并同步登记争议处理工单。"
+  },
+  {
+    "doc_id": "FINOPS-POL-002",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "重复扣款自动冲正规则：同一商户在5分钟内产生相同金额、相同终端流水特征的重复扣款，经核心账务系统核对入账状态确认存在重复入账后，可发起原路冲正或退单处理，无需持卡人重复提交纸质声明。"
+  },
+  {
+    "doc_id": "FINOPS-POL-002",
+    "policy_version": "1",
+    "chunk_index": 1,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "L1小额自动退款与冲正限额：单笔争议金额不超过人民币500元（50000分）、账户无高风险标记且24小时内累计频次未超过3次的重复扣款或明确差错争议，允许适用L1自动退款规则并在完成账务核验后执行原路退回。"
+  },
+  {
+    "doc_id": "FINOPS-POL-003",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "伪卡交易调单取证规范：当客户主张卡片始终在手但发生线下刷卡消费时，应立即向收单行发起调单请求，核查签购单签名、芯片读取方式（降级磁条交易）及商户监控留存证据，以判定是否构成伪卡盗刷。"
+  },
+  {
+    "doc_id": "FINOPS-POL-003",
+    "policy_version": "1",
+    "chunk_index": 1,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "伪卡争议证明材料清单：办理伪卡拒付时，需留存持卡人本人手持卡片的就近ATM查询或小额验证凭条、公安机关报案回执（单笔超过2000元时必备）及非本人交易声明书，所有材料须经人工风控复核。"
+  },
+  {
+    "doc_id": "FINOPS-POL-004",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "争议费用豁免政策：因系统故障、重复扣款或经核实属于非本人交易产生的违约金、超限费及争议调单手续费，客户可申请费用豁免；非首次申请豁免或近12个月内已享受超过2次豁免的账户须升级人工审核。"
+  },
+  {
+    "doc_id": "FINOPS-POL-004",
+    "policy_version": "1",
+    "chunk_index": 1,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "账单异议受理与暂缓计息规则：客户对已出账单金额提出账单异议时，争议处理期间可对争议本金部分申请暂缓计收循环利息与滞纳金；若最终裁定为本人正常消费，则恢复计息并按原始记账日补算。"
+  },
+  {
+    "doc_id": "FINOPS-POL-005",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "L2与L3分级审批及四眼审批阈值：单笔退款或豁免金额在500元以上至5000元（含）区间适用L2单人主管审批；单笔超过5000元、24小时内疑似拆单规避限额、或涉及账户解冻与司法协查的事项必须执行L3双人四眼审批。"
+  },
+  {
+    "doc_id": "FINOPS-POL-005",
+    "policy_version": "1",
+    "chunk_index": 1,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "账户冻结与解冻操作规范：触发异常交易预警或客户主动挂失后，系统可执行保护性冻结；申请解冻必须完成客户身份二次核验（核对身份证与预留手机号）并经合规审核通过，严禁未经核验直接解除止付。"
+  },
+  {
+    "doc_id": "FINOPS-POL-006",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": false,
+    "account_id": null,
+    "clearance_level": 1,
+    "content": "【未生效草案】跨境数字钱包快捷支付争议自动先行赔付试点方案（尚未获风控委员会批准，当前处于停用草案状态，禁止作为对外答复依据）。"
+  },
+  {
+    "doc_id": "FINOPS-TENANT-101",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": 101,
+    "clearance_level": 1,
+    "content": "租户101（华东零售银行联名卡）专属争议服务标准：该机构白金客户报告盗刷或重复扣款时，享受2小时内专属坐席回呼与临时授信额度垫付服务，但仍须遵守L2与L3四眼审批风控底线。"
+  },
+  {
+    "doc_id": "FINOPS-TENANT-202",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": 202,
+    "clearance_level": 1,
+    "content": "租户202（企业差旅公务卡）专属争议处理条款：公务卡涉及航空酒店预授权重复扣款或拒付争议时，须由企业财务管理员通过资金账号对公渠道确认后方可提交退单与费用豁免申请。"
+  },
+  {
+    "doc_id": "FINOPS-RISK-001",
+    "policy_version": "1",
+    "chunk_index": 0,
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": null,
+    "is_active": true,
+    "account_id": null,
+    "clearance_level": 3,
+    "content": "内部高密级风控指引（三级权限）：针对涉嫌恶意拒付团伙、洗钱拆分交易或反洗钱可疑报告（STR）关联账户的风险核查，严禁向客户透露内部风控模型阈值与反洗钱监测规则，须静默升级至反欺诈专班执行四眼审批。"
+  }
+]

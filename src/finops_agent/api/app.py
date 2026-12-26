@@ -1,11 +1,13 @@
-"""FastAPI application factory exposing /healthz and Chatwoot webhook intake."""
+"""FastAPI application factory exposing /healthz, Chatwoot intake, and RAG lifecycle."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, status
 from fastapi.responses import JSONResponse
 from psycopg_pool import AsyncConnectionPool
@@ -24,6 +26,7 @@ from finops_agent.api.webhooks import (
     create_chatwoot_webhook_router,
 )
 from finops_agent.config import Settings
+from finops_agent.rag.tokenizer import FinOpsTokenizer
 
 
 def create_app(
@@ -31,30 +34,51 @@ def create_app(
     db_probe: DatabaseProbe | None = None,
     webhook_intake_handler: WebhookIntakeHandler | None = None,
     clock: ClockFn | None = None,
+    rag_tokenizer: FinOpsTokenizer | None = None,
+    preload_tokenizer: bool = True,
+    http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
-    """Build the FastAPI application with pooled DB health probe and Chatwoot webhook intake."""
+    """Build the FastAPI application with pooled DB probe, webhook intake, and RAG lifespan."""
     resolved_settings = settings or Settings()
     conninfo = resolved_settings.build_db_conninfo()
     pool_holder: list[AsyncConnectionPool[Any]] = []
 
     @asynccontextmanager
-    async def lifespan(_application: FastAPI) -> AsyncGenerator[None, None]:
-        if db_probe is None and conninfo:
-            pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
-                conninfo=conninfo,
-                min_size=0,
-                max_size=10,
-                open=False,
-                kwargs={"connect_timeout": resolved_settings.db_connect_timeout_seconds},
-            )
-            await pool.open(wait=False)
-            pool_holder.append(pool)
-            try:
-                yield
-            finally:
-                pool_holder.clear()
-                await pool.close()
-        else:
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
+        tokenizer = rag_tokenizer or FinOpsTokenizer(
+            cache_file=resolved_settings.jieba_cache_file,
+        )
+        application.state.rag_tokenizer = tokenizer
+        if preload_tokenizer:
+            await asyncio.to_thread(tokenizer.preload)
+
+        owns_http_client = http_client is None
+        managed_http_client = http_client or httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+        application.state.http_client = managed_http_client
+
+        async with AsyncExitStack() as stack:
+            if owns_http_client:
+                stack.push_async_callback(managed_http_client.aclose)
+
+            if db_probe is None and conninfo:
+                pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
+                    conninfo=conninfo,
+                    min_size=0,
+                    max_size=10,
+                    open=False,
+                    kwargs={"connect_timeout": resolved_settings.db_connect_timeout_seconds},
+                )
+                await pool.open(wait=False)
+                pool_holder.append(pool)
+
+                async def _close_pool(target_pool: AsyncConnectionPool[Any] = pool) -> None:
+                    pool_holder.clear()
+                    await target_pool.close()
+
+                stack.push_async_callback(_close_pool)
+
             yield
 
     async def _run_probe() -> DatabaseHealth:

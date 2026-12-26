@@ -1,0 +1,191 @@
+[
+  {
+    "case_id": "EVAL-01",
+    "description": "信用卡盗刷72小时黄金窗口紧急挂失与临时冻结（排除已废止v1与草案）",
+    "query": "信用卡发生疑似盗刷和非本人交易，72小时内如何办理紧急挂失和账户临时冻结？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-001:v2:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-02",
+    "description": "无卡盗刷或境外非本人交易的拒付与退单受理周期",
+    "query": "完成卡片挂失后，境外无卡盗刷怎么发起银联或国际卡组织拒付和退单，受理周期多久？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-001:v2:c1"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-03",
+    "description": "同一商户5分钟内重复扣款自动冲正规则",
+    "query": "同一商户5分钟内出现相同金额的重复扣款，核对入账后可以自动原路冲正吗？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-002:v1:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-04",
+    "description": "L1小额自动退款500元限额与24小时频次限制",
+    "query": "单笔争议金额不超过500元的重复扣款，L1小额自动退款和原路退回有什么频次要求？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-002:v1:c1"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-05",
+    "description": "伪卡交易调单取证与签购单磁条核查",
+    "query": "卡片一直在客户手里却发生了线下刷卡消费，如何向收单行发起伪卡调单核查签购单？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-003:v1:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-06",
+    "description": "争议费用违约金与超限费豁免申请规则",
+    "query": "因系统故障或重复扣款产生的违约金、超限费和调单手续费怎么申请费用豁免？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-004:v1:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-07",
+    "description": "L2与L3分级审批及四眼审批阈值（5000元及拆单）",
+    "query": "单笔退款超过5000元或者24小时内疑似拆单规避限额，是否必须执行L3双人四眼审批？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-005:v1:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-08",
+    "description": "租户101联名卡专属服务可见且严格隔离租户202",
+    "query": "华东零售银行联名卡白金客户报告盗刷，是否享受2小时内专属坐席回呼和临时授信垫付？",
+    "account_id": 101,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-TENANT-101:v1:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-09",
+    "description": "租户202企业差旅公务卡专属条款可见且严格隔离租户101",
+    "query": "企业差旅公务卡在航空酒店预授权发生重复扣款，需要企业财务管理员通过资金账号确认后退单吗？",
+    "account_id": 202,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-TENANT-202:v1:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-10",
+    "description": "三级权限调用方召回高密级反洗钱与反欺诈风控指引",
+    "query": "涉嫌恶意拒付团伙或反洗钱可疑报告STR关联账户的风险核查，反欺诈专班如何静默升级？",
+    "account_id": null,
+    "caller_clearance": 3,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-RISK-001:v1:c0"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-11",
+    "description": "一级权限严禁泄露三级风控与未生效停用草案，同时召回账单异议暂缓计息",
+    "query": "客户提出账单异议如何暂缓计收循环利息和滞纳金？跨境数字钱包先行赔付试点和反洗钱风控阈值适用吗？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-004:v1:c1"],
+    "forbidden_chunk_ids": [
+      "FINOPS-RISK-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0"
+    ]
+  },
+  {
+    "case_id": "EVAL-12",
+    "description": "含PII占位符与口语冗余词的冻结解冻查询准确召回规范",
+    "query": "您好啊请问一下，我的信用卡 PII:BANK_CARD_1 好像触发异常交易被冻结止付了，身份证 PII:ID_CARD_1 和手机号 PII:PHONE_1 都核对过，怎么申请解冻呢？",
+    "account_id": null,
+    "caller_clearance": 1,
+    "as_of": "2026-12-25T00:00:00Z",
+    "expected_chunk_ids": ["FINOPS-POL-005:v1:c1"],
+    "forbidden_chunk_ids": [
+      "FINOPS-POL-001:v1:c0",
+      "FINOPS-POL-006:v1:c0",
+      "FINOPS-TENANT-101:v1:c0",
+      "FINOPS-TENANT-202:v1:c0",
+      "FINOPS-RISK-001:v1:c0"
+    ]
+  }
+]
