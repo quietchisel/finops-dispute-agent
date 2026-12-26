@@ -247,7 +247,7 @@ def test_vault_from_settings_fails_closed_while_settings_allow_unset_key() -> No
     }
     settings = Settings(**settings_kwargs)
     assert settings.pii_vault_fernet_key is None
-    assert settings.pii_vault_ttl_hours == 24
+    assert settings.pii_vault_ttl_hours == 72
 
     with pytest.raises(PrivacyConfigError):
         PIIVault.from_settings(settings)

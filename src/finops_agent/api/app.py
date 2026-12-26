@@ -1,4 +1,4 @@
-"""FastAPI application factory exposing /healthz, Chatwoot intake, and RAG lifecycle."""
+"""FastAPI application factory exposing /healthz, Chatwoot intake, RAG, and dual MCP gateways."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, status
 from fastapi.responses import JSONResponse
+from mcp.server.transport_security import TransportSecuritySettings
 from psycopg_pool import AsyncConnectionPool
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from finops_agent.api.health import (
     EXPECTED_SCHEMAS,
@@ -26,7 +28,50 @@ from finops_agent.api.webhooks import (
     create_chatwoot_webhook_router,
 )
 from finops_agent.config import Settings
+from finops_agent.mcp.chatwoot_client import ChatwootPrivateNoteClient
+from finops_agent.mcp.context import MCPInternalSecurityMiddleware
+from finops_agent.mcp.servers import build_read_mcp_server, build_write_mcp_server
+from finops_agent.rag.clients import (
+    DashScopeEmbeddingClient,
+    DashScopeRerankClient,
+    is_placeholder_or_missing_api_key,
+)
+from finops_agent.rag.retriever import HybridRetriever
 from finops_agent.rag.tokenizer import FinOpsTokenizer
+
+_MCP_MOUNT_PATHS = frozenset({"/internal/mcp/read", "/internal/mcp/write"})
+_MCP_INTERNAL_ALLOWED_HOSTS: tuple[str, ...] = (
+    "127.0.0.1",
+    "127.0.0.1:*",
+    "localhost",
+    "localhost:*",
+    "[::1]",
+    "[::1]:*",
+    "agent",
+    "agent:*",
+)
+_MCP_TEST_ALLOWED_HOSTS: tuple[str, ...] = (
+    "testserver",
+    "testserver:*",
+)
+
+
+class _MCPMountPathNormalizerMiddleware:
+    """Normalize exact ``/internal/mcp/{read,write}`` paths to avoid Starlette 307 redirects."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("path") in _MCP_MOUNT_PATHS:
+            normalized_path = f"{scope['path']}/"
+            updated_scope = dict(scope)
+            updated_scope["path"] = normalized_path
+            if "raw_path" in updated_scope:
+                updated_scope["raw_path"] = normalized_path.encode("ascii")
+            await self._app(updated_scope, receive, send)
+            return
+        await self._app(scope, receive, send)
 
 
 def create_app(
@@ -37,11 +82,79 @@ def create_app(
     rag_tokenizer: FinOpsTokenizer | None = None,
     preload_tokenizer: bool = True,
     http_client: httpx.AsyncClient | None = None,
+    mcp_core_pool: AsyncConnectionPool[Any] | None = None,
+    chatwoot_client: ChatwootPrivateNoteClient | None = None,
+    rag_retriever: HybridRetriever | None = None,
 ) -> FastAPI:
-    """Build the FastAPI application with pooled DB probe, webhook intake, and RAG lifespan."""
+    """Build the FastAPI app with dual PG pools, webhook intake, RAG, and dual MCP gateways."""
     resolved_settings = settings or Settings()
     conninfo = resolved_settings.build_db_conninfo()
+    core_conninfo = resolved_settings.build_mcp_core_db_conninfo()
+    core_password_configured = bool(
+        resolved_settings.mcp_core_db_password.get_secret_value().strip()
+    )
+
     pool_holder: list[AsyncConnectionPool[Any]] = []
+    core_pool_holder: list[AsyncConnectionPool[Any]] = []
+    chatwoot_holder: list[ChatwootPrivateNoteClient] = []
+    retriever_holder: list[HybridRetriever] = []
+
+    def _get_agent_pool() -> AsyncConnectionPool[Any] | None:
+        return pool_holder[0] if pool_holder else None
+
+    def _get_core_pool() -> AsyncConnectionPool[Any] | None:
+        return core_pool_holder[0] if core_pool_holder else None
+
+    def _get_chatwoot_client() -> ChatwootPrivateNoteClient | None:
+        return chatwoot_holder[0] if chatwoot_holder else None
+
+    def _get_retriever() -> HybridRetriever:
+        if retriever_holder:
+            return retriever_holder[0]
+        fallback_tokenizer = rag_tokenizer or FinOpsTokenizer(
+            cache_file=resolved_settings.jieba_cache_file,
+        )
+        return HybridRetriever(
+            tokenizer=fallback_tokenizer,
+            iterative_scan=resolved_settings.pgvector_iterative_scan,
+            expected_dimensions=resolved_settings.embedding_dimensions,
+        )
+
+    allowed_hosts = list(_MCP_INTERNAL_ALLOWED_HOSTS)
+    if resolved_settings.app_env.strip().lower() in ("test", "testing"):
+        allowed_hosts.extend(_MCP_TEST_ALLOWED_HOSTS)
+
+    transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=[],
+    )
+
+    read_mcp_server = build_read_mcp_server(
+        settings=resolved_settings,
+        agent_pool_provider=_get_agent_pool,
+        core_pool_provider=_get_core_pool,
+        retriever_provider=_get_retriever,
+    )
+    write_mcp_server = build_write_mcp_server(
+        settings=resolved_settings,
+        agent_pool_provider=_get_agent_pool,
+        core_pool_provider=_get_core_pool,
+        chatwoot_client_provider=_get_chatwoot_client,
+    )
+
+    read_mcp_http_app = read_mcp_server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        streamable_http_path="/",
+        transport_security=transport_security,
+    )
+    write_mcp_http_app = write_mcp_server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        streamable_http_path="/",
+        transport_security=transport_security,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
@@ -58,9 +171,50 @@ def create_app(
         )
         application.state.http_client = managed_http_client
 
+        active_chatwoot_client = chatwoot_client or ChatwootPrivateNoteClient(
+            http_client=managed_http_client,
+            settings=resolved_settings,
+        )
+        application.state.chatwoot_client = active_chatwoot_client
+
+        if rag_retriever is not None:
+            active_retriever = rag_retriever
+        else:
+            embedding_client: DashScopeEmbeddingClient | None = None
+            if not is_placeholder_or_missing_api_key(resolved_settings.embedding_api_key):
+                embedding_client = DashScopeEmbeddingClient(
+                    http_client=managed_http_client,
+                    base_url=resolved_settings.embedding_base_url,
+                    model=resolved_settings.embedding_model,
+                    api_key=resolved_settings.embedding_api_key,
+                    dimensions=resolved_settings.embedding_dimensions,
+                )
+            rerank_client: DashScopeRerankClient | None = None
+            if not is_placeholder_or_missing_api_key(resolved_settings.rerank_api_key):
+                rerank_client = DashScopeRerankClient(
+                    http_client=managed_http_client,
+                    base_url=resolved_settings.rerank_base_url,
+                    model=resolved_settings.rerank_model,
+                    api_key=resolved_settings.rerank_api_key,
+                )
+            active_retriever = HybridRetriever(
+                tokenizer=tokenizer,
+                embedding_client=embedding_client,
+                rerank_client=rerank_client,
+                iterative_scan=resolved_settings.pgvector_iterative_scan,
+                expected_dimensions=resolved_settings.embedding_dimensions,
+            )
+        application.state.rag_retriever = active_retriever
+
         async with AsyncExitStack() as stack:
             if owns_http_client:
                 stack.push_async_callback(managed_http_client.aclose)
+
+            chatwoot_holder.append(active_chatwoot_client)
+            stack.callback(chatwoot_holder.clear)
+
+            retriever_holder.append(active_retriever)
+            stack.callback(retriever_holder.clear)
 
             if db_probe is None and conninfo:
                 pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
@@ -68,7 +222,10 @@ def create_app(
                     min_size=0,
                     max_size=10,
                     open=False,
-                    kwargs={"connect_timeout": resolved_settings.db_connect_timeout_seconds},
+                    kwargs={
+                        "connect_timeout": resolved_settings.db_connect_timeout_seconds,
+                        "autocommit": True,
+                    },
                 )
                 await pool.open(wait=False)
                 pool_holder.append(pool)
@@ -78,6 +235,36 @@ def create_app(
                     await target_pool.close()
 
                 stack.push_async_callback(_close_pool)
+
+            if mcp_core_pool is not None:
+                core_pool_holder.append(mcp_core_pool)
+                stack.callback(core_pool_holder.clear)
+            elif db_probe is None and core_password_configured and core_conninfo:
+                managed_core_pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
+                    conninfo=core_conninfo,
+                    min_size=0,
+                    max_size=10,
+                    open=False,
+                    kwargs={
+                        "connect_timeout": resolved_settings.db_connect_timeout_seconds,
+                        "autocommit": True,
+                    },
+                )
+                await managed_core_pool.open(wait=False)
+                core_pool_holder.append(managed_core_pool)
+
+                async def _close_core_pool(
+                    target_pool: AsyncConnectionPool[Any] = managed_core_pool,
+                ) -> None:
+                    core_pool_holder.clear()
+                    await target_pool.close()
+
+                stack.push_async_callback(_close_core_pool)
+
+            application.state.mcp_core_pool = _get_core_pool()
+
+            await stack.enter_async_context(read_mcp_server.session_manager.run())
+            await stack.enter_async_context(write_mcp_server.session_manager.run())
 
             yield
 
@@ -102,6 +289,9 @@ def create_app(
         openapi_url=None,
         lifespan=lifespan,
     )
+    application.add_middleware(_MCPMountPathNormalizerMiddleware)
+    application.state.read_mcp_server = read_mcp_server
+    application.state.write_mcp_server = write_mcp_server
 
     @application.get("/healthz", response_model=HealthResponse)
     async def healthz() -> JSONResponse:
@@ -131,6 +321,23 @@ def create_app(
             intake_handler=webhook_intake_handler,
             clock=clock,
         )
+    )
+
+    application.mount(
+        "/internal/mcp/read",
+        MCPInternalSecurityMiddleware(
+            read_mcp_http_app,
+            settings=resolved_settings,
+            clock=clock,
+        ),
+    )
+    application.mount(
+        "/internal/mcp/write",
+        MCPInternalSecurityMiddleware(
+            write_mcp_http_app,
+            settings=resolved_settings,
+            clock=clock,
+        ),
     )
 
     return application
