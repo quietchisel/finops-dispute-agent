@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import httpx
@@ -58,10 +58,12 @@ def create_app(
         )
         application.state.http_client = managed_http_client
 
-        pool: AsyncConnectionPool[Any] | None = None
-        try:
+        async with AsyncExitStack() as stack:
+            if owns_http_client:
+                stack.push_async_callback(managed_http_client.aclose)
+
             if db_probe is None and conninfo:
-                pool = AsyncConnectionPool(
+                pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
                     conninfo=conninfo,
                     min_size=0,
                     max_size=10,
@@ -70,13 +72,14 @@ def create_app(
                 )
                 await pool.open(wait=False)
                 pool_holder.append(pool)
+
+                async def _close_pool(target_pool: AsyncConnectionPool[Any] = pool) -> None:
+                    pool_holder.clear()
+                    await target_pool.close()
+
+                stack.push_async_callback(_close_pool)
+
             yield
-        finally:
-            if pool is not None:
-                pool_holder.clear()
-                await pool.close()
-            if owns_http_client:
-                await managed_http_client.aclose()
 
     async def _run_probe() -> DatabaseHealth:
         if db_probe is not None:

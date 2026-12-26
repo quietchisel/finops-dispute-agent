@@ -1,17 +1,20 @@
-"""Unit tests for DashScope clients, 3-state circuit breaker, live ingest guard, and app lifespan."""
+"""Unit tests for DashScope clients, epoch-fenced circuit breaker, models, and app lifespan."""
 
 from __future__ import annotations
 
 import asyncio
 import math
+import secrets
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import respx
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
+import finops_agent.api.app as app_module
 from finops_agent.api.app import create_app
 from finops_agent.api.health import EXPECTED_SCHEMAS, DatabaseHealth
 from finops_agent.config import Settings
@@ -21,17 +24,21 @@ from finops_agent.rag.clients import (
     CircuitState,
     DashScopeEmbeddingClient,
     DashScopeRerankClient,
+    EmbeddingDatum,
     EmbeddingUnavailableError,
+    RerankResultItem,
     RerankUnavailableError,
     is_placeholder_or_missing_api_key,
 )
+from finops_agent.rag.ingest import PolicyDocumentRecord
 from finops_agent.rag.ingest import main as ingest_main
+from finops_agent.rag.retriever import RetrievalRequest
 from finops_agent.rag.tokenizer import FinOpsTokenizer
 
 EMBED_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 EMBED_ENDPOINT = f"{EMBED_BASE_URL}/embeddings"
 RERANK_ENDPOINT = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
-VALID_TEST_KEY = "sk-unit-test-secret-9999"
+VALID_TEST_KEY = f"sk-unit-{secrets.token_hex(12)}"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_PATH = REPO_ROOT / "data" / "policies" / "finops_policies_v1.json"
 
@@ -158,6 +165,14 @@ async def test_embedding_client_succeeds_on_second_attempt_after_retryable_503()
             "embedding_invalid_response",
         ),
         (
+            httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.0, 0.0, 0.0, 0.0]}]}),
+            "embedding_invalid_response",
+        ),
+        (
+            httpx.Response(200, json={"data": [{"index": 0, "embedding": [True, 0.2, 0.3, 0.4]}]}),
+            "embedding_invalid_response",
+        ),
+        (
             httpx.Response(200, json=_ok_embed_payload(count=2, dims=4)),
             "embedding_invalid_response",
         ),
@@ -188,6 +203,7 @@ async def test_embedding_client_non_retryable_errors_do_zero_retries_and_never_t
     assert route.call_count == 1  # strictly 0 retries
     assert exc_info.value.reason == expected_reason
     assert VALID_TEST_KEY not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
     assert breaker.consecutive_failures == 0
     assert breaker.state == CircuitState.CLOSED
 
@@ -308,6 +324,271 @@ async def test_circuit_breaker_three_states_and_single_probe_anti_thundering_her
 
 
 @pytest.mark.asyncio
+async def test_circuit_breaker_half_open_probe_cancellation_unexpected_error_and_lease_timeout() -> (
+    None
+):
+    clock = _FakeClock(initial=500.0)
+    breaker = AsyncCircuitBreaker(
+        failure_threshold=1,
+        cooldown_seconds=10.0,
+        probe_timeout_seconds=5.0,
+        clock=clock,
+    )
+    # Trip CLOSED -> OPEN, then advance into HALF_OPEN.
+    _, closed_epoch = breaker.before_call()
+    breaker.record_retryable_failure(is_probe=False, epoch=closed_epoch)
+    assert breaker.state == CircuitState.OPEN
+    clock.advance(10.0)
+    assert breaker.state == CircuitState.HALF_OPEN
+
+    # 1. CancelledError during HALF_OPEN probe releases probe slot synchronously without deadlock.
+    probe_entered = asyncio.Event()
+    call_idx = 0
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            probe_entered.set()
+            await asyncio.sleep(60.0)
+        if call_idx == 2:
+            raise RuntimeError("unexpected transport crash")
+        return httpx.Response(200, json=_ok_embed_payload(count=1, dims=4))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(EMBED_ENDPOINT).mock(side_effect=_handler)
+        async with httpx.AsyncClient() as http_client:
+            client = DashScopeEmbeddingClient(
+                http_client=http_client,
+                base_url=EMBED_BASE_URL,
+                model="text-embedding-v3",
+                api_key=VALID_TEST_KEY,
+                dimensions=4,
+                max_retries=1,
+                circuit_breaker=breaker,
+                clock=clock,
+                sleep_fn=_noop_sleep,
+            )
+
+            cancelled_task = asyncio.create_task(client.embed_query("cancel-probe"))
+            await probe_entered.wait()
+            cancelled_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled_task
+
+            # Probe slot is released; state remains HALF_OPEN and next caller is NOT deadlocked.
+            assert breaker.state == CircuitState.HALF_OPEN
+
+            # 2. Unexpected RuntimeError during HALF_OPEN probe also releases slot cleanly.
+            with pytest.raises(RuntimeError, match="unexpected transport crash"):
+                await client.embed_query("crash-probe")
+            assert breaker.state == CircuitState.HALF_OPEN
+
+            # 3. Next caller immediately acquires probe and closes the circuit on success.
+            vec = await client.embed_query("recovery-probe")
+            assert vec == [0.25, 0.25, 0.25, 0.25]
+            assert breaker.state == CircuitState.CLOSED
+
+    # 4. Fallback probe_timeout_seconds lease breaks deadlock even if a manual caller leaks probe.
+    _, ep_c = breaker.before_call()
+    breaker.record_retryable_failure(is_probe=False, epoch=ep_c)
+    clock.advance(10.0)
+    is_probe_1, ep_1 = breaker.before_call()
+    assert is_probe_1 is True
+    with pytest.raises(CircuitOpenError):
+        breaker.before_call()
+
+    clock.advance(5.0)
+    is_probe_2, ep_2 = breaker.before_call()
+    assert is_probe_2 is True
+    assert ep_2 > ep_1
+    # Stale probe #1 completion is ignored by epoch fence.
+    breaker.record_success(is_probe=True, epoch=ep_1)
+    assert breaker.state == CircuitState.HALF_OPEN
+    # Active probe #2 closes cleanly.
+    breaker.record_success(is_probe=True, epoch=ep_2)
+    assert breaker.state == CircuitState.CLOSED
+
+
+def test_circuit_breaker_epoch_fencing_ignores_stale_closed_completions() -> None:
+    clock = _FakeClock(initial=100.0)
+    breaker = AsyncCircuitBreaker(failure_threshold=2, cooldown_seconds=30.0, clock=clock)
+
+    # Slow CLOSED request acquires epoch 0.
+    is_probe_slow, slow_epoch = breaker.before_call()
+    assert is_probe_slow is False
+
+    # Two concurrent CLOSED failures trip the breaker to OPEN (epoch advances).
+    _, ep = breaker.before_call()
+    breaker.record_retryable_failure(is_probe=False, epoch=ep)
+    breaker.record_retryable_failure(is_probe=False, epoch=ep)
+    assert breaker.state == CircuitState.OPEN
+    assert breaker.epoch > slow_epoch
+
+    # Stale CLOSED success / failure arriving during OPEN is ignored.
+    breaker.record_success(is_probe=False, epoch=slow_epoch)
+    assert breaker.state == CircuitState.OPEN
+    breaker.record_retryable_failure(is_probe=False, epoch=slow_epoch)
+    assert breaker.state == CircuitState.OPEN
+
+    # Transition to HALF_OPEN with active probe.
+    clock.advance(30.0)
+    is_probe, probe_epoch = breaker.before_call()
+    assert is_probe is True
+    assert probe_epoch > slow_epoch
+
+    # Stale CLOSED completion arriving during HALF_OPEN (with stale epoch OR is_probe=False)
+    # MUST NOT settle HALF_OPEN into CLOSED or OPEN.
+    breaker.record_success(is_probe=False, epoch=slow_epoch)
+    assert breaker.state == CircuitState.HALF_OPEN
+    breaker.record_success(is_probe=False, epoch=probe_epoch)
+    assert breaker.state == CircuitState.HALF_OPEN
+    breaker.record_retryable_failure(is_probe=False, epoch=slow_epoch)
+    assert breaker.state == CircuitState.HALF_OPEN
+    breaker.record_retryable_failure(is_probe=False, epoch=probe_epoch)
+    assert breaker.state == CircuitState.HALF_OPEN
+
+    # Real probe settles HALF_OPEN -> CLOSED.
+    breaker.record_success(is_probe=True, epoch=probe_epoch)
+    assert breaker.state == CircuitState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_half_open_probe_fires_strictly_one_request_even_with_max_retries_one() -> None:
+    clock = _FakeClock(initial=200.0)
+    breaker = AsyncCircuitBreaker(failure_threshold=1, cooldown_seconds=10.0, clock=clock)
+    _, ep = breaker.before_call()
+    breaker.record_retryable_failure(is_probe=False, epoch=ep)
+    clock.advance(10.0)
+    assert breaker.state == CircuitState.HALF_OPEN
+
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.post(EMBED_ENDPOINT).mock(
+            return_value=httpx.Response(503, json={"message": "still down"})
+        )
+        async with httpx.AsyncClient() as http_client:
+            client = DashScopeEmbeddingClient(
+                http_client=http_client,
+                base_url=EMBED_BASE_URL,
+                model="text-embedding-v3",
+                api_key=VALID_TEST_KEY,
+                dimensions=4,
+                max_retries=1,
+                circuit_breaker=breaker,
+                clock=clock,
+                sleep_fn=_noop_sleep,
+            )
+            with pytest.raises(EmbeddingUnavailableError):
+                await client.embed_query("probe-no-retry")
+
+    assert route.call_count == 1  # strictly 1 upstream request, 0 retries for probe
+    assert breaker.state == CircuitState.OPEN
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_timeout_and_skip_wasted_backoff_and_backoff_cancel() -> None:
+    # 1. True asyncio.timeout enforces wall-clock limit on hanging embedding & rerank transports.
+    async def _hanging_handler(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5.0)
+        return httpx.Response(200, json=_ok_embed_payload(count=1, dims=4))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(EMBED_ENDPOINT).mock(side_effect=_hanging_handler)
+        mock.post(RERANK_ENDPOINT).mock(side_effect=_hanging_handler)
+        async with httpx.AsyncClient() as http_client:
+            embed_client = DashScopeEmbeddingClient(
+                http_client=http_client,
+                base_url=EMBED_BASE_URL,
+                model="text-embedding-v3",
+                api_key=VALID_TEST_KEY,
+                dimensions=4,
+                timeout_seconds=0.05,
+                max_retries=0,
+            )
+            with pytest.raises(EmbeddingUnavailableError) as embed_exc:
+                await embed_client.embed_query("wall-clock-timeout")
+            assert embed_exc.value.reason == "embedding_service_unavailable"
+
+            rerank_client = DashScopeRerankClient(
+                http_client=http_client,
+                base_url=RERANK_ENDPOINT,
+                model="gte-rerank-v2",
+                api_key=VALID_TEST_KEY,
+                timeout_seconds=0.05,
+            )
+            with pytest.raises(RerankUnavailableError) as rerank_exc:
+                await rerank_client.rerank(query="盗刷", documents=["doc"], top_n=1)
+            assert rerank_exc.value.reason == "rerank_timeout"
+            assert rerank_exc.value.__cause__ is None
+
+    # 2. Skip wasted backoff sleep when retry_delay >= remaining_after.
+    clock = _FakeClock(initial=100.0)
+    sleep_calls: list[float] = []
+
+    async def _recording_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    async def _slow_503_handler(_request: httpx.Request) -> httpx.Response:
+        clock.advance(0.90)  # Leaves only 0.10s out of 1.0s budget; retry_delay=0.25s >= 0.10s.
+        return httpx.Response(503, json={"message": "slow failure"})
+
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.post(EMBED_ENDPOINT).mock(side_effect=_slow_503_handler)
+        async with httpx.AsyncClient() as http_client:
+            client = DashScopeEmbeddingClient(
+                http_client=http_client,
+                base_url=EMBED_BASE_URL,
+                model="text-embedding-v3",
+                api_key=VALID_TEST_KEY,
+                dimensions=4,
+                timeout_seconds=1.0,
+                max_retries=1,
+                retry_base_delay_seconds=0.25,
+                clock=clock,
+                sleep_fn=_recording_sleep,
+                jitter_fn=lambda _low, _high: 0.0,
+            )
+            with pytest.raises(EmbeddingUnavailableError):
+                await client.embed_query("budget-exhausted")
+
+    assert route.call_count == 1
+    assert sleep_calls == []
+
+    # 3. Cancellation during retry backoff after retryable 503 records the retryable failure.
+    clock2 = _FakeClock(initial=100.0)
+    breaker2 = AsyncCircuitBreaker(failure_threshold=2, cooldown_seconds=30.0, clock=clock2)
+    backoff_entered = asyncio.Event()
+
+    async def _blocking_sleep(_delay: float) -> None:
+        backoff_entered.set()
+        await asyncio.sleep(60.0)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(EMBED_ENDPOINT).mock(return_value=httpx.Response(503, json={"message": "down"}))
+        async with httpx.AsyncClient() as http_client:
+            client2 = DashScopeEmbeddingClient(
+                http_client=http_client,
+                base_url=EMBED_BASE_URL,
+                model="text-embedding-v3",
+                api_key=VALID_TEST_KEY,
+                dimensions=4,
+                timeout_seconds=5.0,
+                max_retries=1,
+                retry_base_delay_seconds=0.25,
+                circuit_breaker=breaker2,
+                clock=clock2,
+                sleep_fn=_blocking_sleep,
+            )
+            task = asyncio.create_task(client2.embed_query("cancel-in-backoff"))
+            await backoff_entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    assert breaker2.consecutive_failures == 1
+
+
+@pytest.mark.asyncio
 async def test_rerank_client_happy_path_and_strict_error_classification() -> None:
     with respx.mock(assert_all_called=True) as mock:
         route = mock.post(RERANK_ENDPOINT).mock(
@@ -347,6 +628,7 @@ async def test_rerank_client_happy_path_and_strict_error_classification() -> Non
     ("side_effect", "expected_reason"),
     [
         (httpx.ReadTimeout("3s timeout"), "rerank_timeout"),
+        (httpx.ConnectError("connection reset"), "rerank_http_error"),
         (httpx.Response(429, json={"message": "rate limit"}), "rerank_http_error"),
         (httpx.Response(500, json={"message": "server error"}), "rerank_http_error"),
         (httpx.Response(401, json={"message": "unauthorized"}), "rerank_http_error"),
@@ -375,6 +657,13 @@ async def test_rerank_client_happy_path_and_strict_error_classification() -> Non
         (
             httpx.Response(
                 200,
+                json={"output": {"results": [{"index": 0, "relevance_score": True}]}},
+            ),
+            "rerank_invalid_response",
+        ),
+        (
+            httpx.Response(
+                200,
                 content=b'{"output":{"results":[{"index":0,"relevance_score":NaN}]}}',
                 headers={"Content-Type": "application/json"},
             ),
@@ -382,7 +671,7 @@ async def test_rerank_client_happy_path_and_strict_error_classification() -> Non
         ),
     ],
 )
-async def test_rerank_client_zero_retries_and_typed_reasons(
+async def test_rerank_client_zero_retries_typed_reasons_and_no_chained_secret_cause(
     side_effect: Any,
     expected_reason: str,
 ) -> None:
@@ -402,6 +691,88 @@ async def test_rerank_client_zero_retries_and_typed_reasons(
     assert route.call_count == 1  # strictly 0 retries for Fail-Open
     assert exc_info.value.reason == expected_reason
     assert VALID_TEST_KEY not in str(exc_info.value)
+    # Prevent chained httpx exceptions carrying Authorization: Bearer headers.
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None or exc_info.value.__suppress_context__ is True
+
+
+@pytest.mark.asyncio
+async def test_validation_error_messages_do_not_echo_raw_upstream_payloads() -> None:
+    sentinel = "SENSITIVE_UPSTREAM_PAYLOAD_SENTINEL_999"
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(EMBED_ENDPOINT).mock(
+            return_value=httpx.Response(200, json={"data": sentinel}),
+        )
+        mock.post(RERANK_ENDPOINT).mock(
+            return_value=httpx.Response(200, json={"output": {"results": sentinel}}),
+        )
+        async with httpx.AsyncClient() as http_client:
+            embed_client = DashScopeEmbeddingClient(
+                http_client=http_client,
+                base_url=EMBED_BASE_URL,
+                model="text-embedding-v3",
+                api_key=VALID_TEST_KEY,
+                dimensions=4,
+            )
+            with pytest.raises(EmbeddingUnavailableError) as embed_exc:
+                await embed_client.embed_query("盗刷")
+            assert sentinel not in str(embed_exc.value)
+            assert "validation error(s)" in str(embed_exc.value)
+
+            rerank_client = DashScopeRerankClient(
+                http_client=http_client,
+                base_url=RERANK_ENDPOINT,
+                model="gte-rerank-v2",
+                api_key=VALID_TEST_KEY,
+            )
+            with pytest.raises(RerankUnavailableError) as rerank_exc:
+                await rerank_client.rerank(query="盗刷", documents=["doc"], top_n=1)
+            assert sentinel not in str(rerank_exc.value)
+            assert "validation error(s)" in str(rerank_exc.value)
+
+
+def test_pydantic_pre_coercion_bool_guards_bigint_bounds_and_iterative_scan_setting() -> None:
+    # 1. Pre-coercion boolean rejection on rerank & embedding response models.
+    with pytest.raises(ValidationError):
+        RerankResultItem.model_validate({"index": 0, "relevance_score": True})
+    with pytest.raises(ValidationError):
+        RerankResultItem.model_validate({"index": False, "relevance_score": 0.5})
+    with pytest.raises(ValidationError):
+        EmbeddingDatum.model_validate({"index": 0, "embedding": [True, 0.5]})
+    with pytest.raises(ValidationError):
+        EmbeddingDatum.model_validate({"index": True, "embedding": [0.5, 0.5]})
+
+    # 2. Pre-coercion boolean rejection & BIGINT overflow on RetrievalRequest.
+    for bad_kwargs in (
+        {"query": "盗刷", "account_id": True},
+        {"query": "盗刷", "caller_clearance": True},
+        {"query": "盗刷", "top_k": True},
+        {"query": "盗刷", "account_id": 9_223_372_036_854_775_808},
+    ):
+        with pytest.raises(ValidationError):
+            RetrievalRequest.model_validate(bad_kwargs)
+
+    # 3. Pre-coercion boolean rejection & BIGINT overflow on PolicyDocumentRecord.
+    base_doc: dict[str, Any] = {
+        "doc_id": "POL-BOOL",
+        "policy_version": "1",
+        "chunk_index": 0,
+        "effective_from": datetime(2026, 1, 1, tzinfo=UTC),
+        "content": "测试策略内容",
+    }
+    for field_override in (
+        {"account_id": True},
+        {"clearance_level": True},
+        {"chunk_index": False},
+        {"account_id": 9_223_372_036_854_775_808},
+    ):
+        with pytest.raises(ValidationError):
+            PolicyDocumentRecord.model_validate({**base_doc, **field_override})
+
+    # 4. Settings rejects PGVECTOR_ITERATIVE_SCAN="off" at runtime configuration boundary.
+    bad_scan_kwargs: dict[str, Any] = {"_env_file": None, "PGVECTOR_ITERATIVE_SCAN": "off"}
+    with pytest.raises(ValidationError):
+        Settings(**bad_scan_kwargs)
 
 
 def test_ingest_cli_live_mode_safety_guards(
@@ -493,5 +864,43 @@ async def test_fastapi_lifespan_preloads_tokenizer_and_manages_http_client(
             assert app2.state.http_client is external_client
         assert not external_client.is_closed
 
-    # Ensure NaN/Inf validation constant sanity.
     assert math.isfinite(0.25)
+
+
+@pytest.mark.asyncio
+async def test_fastapi_lifespan_still_closes_http_client_when_pool_close_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingClosePool:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.opened = False
+            self.closed = False
+
+        async def open(self, *, wait: bool = False) -> None:
+            _ = wait
+            self.opened = True
+
+        async def close(self) -> None:
+            self.closed = True
+            raise RuntimeError("simulated pool close failure")
+
+    monkeypatch.setattr(app_module, "AsyncConnectionPool", _FailingClosePool)
+
+    settings_kwargs: dict[str, Any] = {
+        "_env_file": None,
+        "APP_ENV": "test",
+        "DATABASE_URL": SecretStr("postgresql://agent_app@127.0.0.1:5432/finops_agent"),
+        "JIEBA_CACHE_FILE": str(tmp_path / "pool_close_err.cache"),
+    }
+    app = create_app(
+        settings=Settings(**settings_kwargs),
+        preload_tokenizer=False,
+    )
+
+    with pytest.raises(RuntimeError, match="simulated pool close failure"):
+        async with app.router.lifespan_context(app):
+            assert not app.state.http_client.is_closed
+
+    # AsyncExitStack guarantees managed_http_client.aclose() still ran despite pool.close() raising.
+    assert app.state.http_client.is_closed

@@ -76,7 +76,7 @@ class Settings(BaseSettings):
         le=1800,
         alias="WORKER_HEARTBEAT_SECONDS",
     )
-    pgvector_iterative_scan: Literal["off", "strict_order", "relaxed_order"] = Field(
+    pgvector_iterative_scan: Literal["relaxed_order", "strict_order"] = Field(
         default="relaxed_order",
         alias="PGVECTOR_ITERATIVE_SCAN",
     )
@@ -111,7 +111,7 @@ class Settings(BaseSettings):
         alias="RERANK_API_KEY",
     )
     jieba_cache_file: str = Field(
-        default="/tmp/finops_jieba.cache",  # noqa: S108 - controlled container tmpfs path
+        default="/tmp/finops_jieba/finops_jieba.cache",  # noqa: S108 - private 0o700 cache subdir
         alias="JIEBA_CACHE_FILE",
     )
 

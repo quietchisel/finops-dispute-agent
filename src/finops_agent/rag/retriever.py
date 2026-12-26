@@ -3,13 +3,15 @@
 Implements ADR-0001 Amendments (2026-12-25) & ADR-0004:
 - Identical SQL pre-filter ``WHERE`` clause (active + clearance + tenant + validity)
   applied inside PostgreSQL for BOTH vector and FTS branches (never post-filtered).
-- Transactional ``SET LOCAL hnsw.iterative_scan = <validated>`` before HNSW cosine search
-  using ``OPERATOR(public.<=>)`` so ``agent_app`` works cleanly without ``public`` in
-  ``search_path``.
+- Transactional ``SET LOCAL hnsw.iterative_scan = <validated>`` before single-key
+  HNSW cosine search using ``OPERATOR(public.<=>)`` so ``agent_app`` exercises
+  the HNSW index cleanly without ``public`` in ``search_path``, with deterministic
+  ``(cosine_distance, chunk_id)`` tie-breaking in Python.
 - Reciprocal Rank Fusion (``k=60``) with deterministic ``chunk_id ASC`` tie-break.
-- 3s Fail-Open cloud rerank (``hybrid_reranked`` -> ``hybrid_rrf_fallback``).
-- Embedding outage/circuit-open degradation to ``fts_only_fallback`` (skipping vector
-  search, RRF fusion, and cloud rerank to avoid compounding latency).
+- Decoupled mode and degradation telemetry: intentionally unconfigured modes
+  (``hybrid_rrf``, ``fts_only``) report ``rerank_degraded=False``, while runtime
+  outages/failures report ``hybrid_rrf_fallback`` / ``fts_only_fallback`` with
+  ``rerank_degraded=True``.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, LiteralString
 
 import psycopg
 from psycopg import sql
@@ -38,12 +40,19 @@ from finops_agent.rag.vectors import DEFAULT_EMBEDDING_DIMENSIONS, format_vector
 
 logger = logging.getLogger(__name__)
 
-RetrievalMode = Literal["hybrid_reranked", "hybrid_rrf_fallback", "fts_only_fallback"]
+RetrievalMode = Literal[
+    "hybrid_reranked",
+    "hybrid_rrf",
+    "hybrid_rrf_fallback",
+    "fts_only",
+    "fts_only_fallback",
+]
 IterativeScanMode = Literal["off", "strict_order", "relaxed_order"]
 
 DEFAULT_RRF_K: Final[int] = 60
 DEFAULT_BRANCH_LIMIT: Final[int] = 20
 MAX_TOP_K: Final[int] = 5
+MAX_PG_BIGINT: Final[int] = 9_223_372_036_854_775_807
 
 _SET_ITERATIVE_SCAN_SQL: Final[dict[IterativeScanMode, sql.SQL]] = {
     "off": sql.SQL("SET LOCAL hnsw.iterative_scan = off"),
@@ -51,7 +60,10 @@ _SET_ITERATIVE_SCAN_SQL: Final[dict[IterativeScanMode, sql.SQL]] = {
     "relaxed_order": sql.SQL("SET LOCAL hnsw.iterative_scan = relaxed_order"),
 }
 
-_VECTOR_SEARCH_SQL: Final[str] = """
+# Single-key ORDER BY on the HNSW operator expression allows PG16 + pgvector
+# to execute an Index Scan over idx_rag_policy_chunks_embedding_hnsw; equal
+# cosine distances are deterministically tie-broken by chunk_id ASC in Python.
+VECTOR_SEARCH_SQL: Final[LiteralString] = """
 SELECT
     chunk_id,
     doc_id,
@@ -68,9 +80,10 @@ WHERE is_active = TRUE
   AND (account_id IS NULL OR account_id = %s::bigint)
   AND effective_from <= %s
   AND (effective_to IS NULL OR effective_to > %s)
-ORDER BY cosine_distance ASC, chunk_id ASC
+ORDER BY embedding OPERATOR(public.<=>) %s::public.vector ASC
 LIMIT %s
 """
+_VECTOR_SEARCH_SQL: Final[LiteralString] = VECTOR_SEARCH_SQL
 
 _FTS_SEARCH_SQL: Final[str] = """
 SELECT
@@ -101,10 +114,17 @@ class RetrievalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1)
-    account_id: int | None = Field(default=None, ge=0)
+    account_id: int | None = Field(default=None, ge=0, le=MAX_PG_BIGINT)
     caller_clearance: int = Field(default=1, ge=0, le=32767)
     as_of: datetime | None = None
     top_k: int = Field(default=MAX_TOP_K, ge=1, le=MAX_TOP_K)
+
+    @field_validator("account_id", "caller_clearance", "top_k", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Integer parameter must not be a bool.")
+        return value
 
     @field_validator("as_of")
     @classmethod
@@ -292,9 +312,9 @@ class HybridRetriever:
             return RetrievalResult(
                 chunks=[],
                 sanitized_query="",
-                retrieval_mode="fts_only_fallback",
-                rerank_degraded=True,
-                fallback_reason="empty_query",
+                retrieval_mode="fts_only",
+                rerank_degraded=False,
+                fallback_reason=None,
                 embedding_latency_ms=0.0,
                 rerank_latency_ms=0.0,
                 db_latency_ms=0.0,
@@ -303,27 +323,50 @@ class HybridRetriever:
                 rrf_candidate_count=0,
             )
 
+        # Intentionally configured FTS-only mode (no embedding client attached).
+        if self._embedding_client is None:
+            db_start = self._clock()
+            fts_rows = await self._run_fts_only_query(
+                conn,
+                tsquery_expr=tsquery_expr,
+                account_id=request.account_id,
+                caller_clearance=request.caller_clearance,
+                as_of=as_of,
+                limit=request.top_k,
+            )
+            db_latency_ms = max(0.0, (self._clock() - db_start) * 1000.0)
+            return RetrievalResult(
+                chunks=self._rows_to_fts_chunks(fts_rows[: request.top_k]),
+                sanitized_query=sanitized_query,
+                retrieval_mode="fts_only",
+                rerank_degraded=False,
+                fallback_reason=None,
+                embedding_latency_ms=0.0,
+                rerank_latency_ms=0.0,
+                db_latency_ms=db_latency_ms,
+                vector_candidate_count=0,
+                fts_candidate_count=len(fts_rows),
+                rrf_candidate_count=0,
+            )
+
         query_vector_literal: str | None = None
         embedding_fallback_reason: str | None = None
         embed_start = self._clock()
-        if self._embedding_client is None:
-            embedding_fallback_reason = "embedding_not_configured"
-        else:
-            try:
-                raw_vector = await self._embedding_client.embed_query(sanitized_query)
-                query_vector_literal = format_vector_literal(
-                    raw_vector,
-                    expected_dimensions=self._expected_dimensions,
-                )
-            except CircuitOpenError as exc:
-                embedding_fallback_reason = exc.reason
-            except EmbeddingUnavailableError as exc:
-                embedding_fallback_reason = exc.reason
-            except ValueError:
-                embedding_fallback_reason = "embedding_invalid_response"
+        try:
+            raw_vector = await self._embedding_client.embed_query(sanitized_query)
+            query_vector_literal = format_vector_literal(
+                raw_vector,
+                expected_dimensions=self._expected_dimensions,
+            )
+        except CircuitOpenError as exc:
+            embedding_fallback_reason = exc.reason
+        except EmbeddingUnavailableError as exc:
+            embedding_fallback_reason = exc.reason
+        except ValueError:
+            embedding_fallback_reason = "embedding_invalid_response"
         embedding_latency_ms = max(0.0, (self._clock() - embed_start) * 1000.0)
 
-        # Degraded path: embedding unavailable or circuit open -> FTS-only fallback.
+        # Degraded path: configured embedding provider failed or circuit is open.
         # Skip vector search, skip RRF fusion, AND skip cloud rerank.
         if embedding_fallback_reason is not None or query_vector_literal is None:
             reason = embedding_fallback_reason or "embedding_service_unavailable"
@@ -345,25 +388,8 @@ class HybridRetriever:
             )
             db_latency_ms = max(0.0, (self._clock() - db_start) * 1000.0)
 
-            fts_chunks = [
-                RetrievedChunk(
-                    chunk_id=row.chunk_id,
-                    doc_id=row.doc_id,
-                    policy_version=row.policy_version,
-                    effective_from=row.effective_from,
-                    effective_to=row.effective_to,
-                    account_id=row.account_id,
-                    clearance_level=row.clearance_level,
-                    content=row.content,
-                    score=row.metric,
-                    vector_rank=None,
-                    fts_rank=rank,
-                    rerank_score=None,
-                )
-                for rank, row in enumerate(fts_rows[: request.top_k], start=1)
-            ]
             return RetrievalResult(
-                chunks=fts_chunks,
+                chunks=self._rows_to_fts_chunks(fts_rows[: request.top_k]),
                 sanitized_query=sanitized_query,
                 retrieval_mode="fts_only_fallback",
                 rerank_degraded=True,
@@ -398,13 +424,14 @@ class HybridRetriever:
             limit=rerank_candidate_limit,
         )
 
+        # Intentionally configured RRF-only mode (no rerank client attached).
         if self._rerank_client is None:
             return RetrievalResult(
                 chunks=rrf_chunks[: request.top_k],
                 sanitized_query=sanitized_query,
-                retrieval_mode="hybrid_rrf_fallback",
-                rerank_degraded=True,
-                fallback_reason="rerank_not_configured",
+                retrieval_mode="hybrid_rrf",
+                rerank_degraded=False,
+                fallback_reason=None,
                 embedding_latency_ms=embedding_latency_ms,
                 rerank_latency_ms=0.0,
                 db_latency_ms=db_latency_ms,
@@ -485,6 +512,26 @@ class HybridRetriever:
             rrf_candidate_count=len(rrf_chunks),
         )
 
+    @staticmethod
+    def _rows_to_fts_chunks(rows: Sequence[_DbCandidateRow]) -> list[RetrievedChunk]:
+        return [
+            RetrievedChunk(
+                chunk_id=row.chunk_id,
+                doc_id=row.doc_id,
+                policy_version=row.policy_version,
+                effective_from=row.effective_from,
+                effective_to=row.effective_to,
+                account_id=row.account_id,
+                clearance_level=row.clearance_level,
+                content=row.content,
+                score=row.metric,
+                vector_rank=None,
+                fts_rank=rank,
+                rerank_score=None,
+            )
+            for rank, row in enumerate(rows, start=1)
+        ]
+
     async def retrieve_vector_only_with_connection(
         self,
         conn: psycopg.AsyncConnection[Any],
@@ -516,10 +563,12 @@ class HybridRetriever:
                     request.account_id,
                     as_of,
                     as_of,
+                    vector_literal,
                     request.top_k,
                 ),
             )
             rows = [_row_to_candidate(row) for row in await cur.fetchall()]
+        rows.sort(key=lambda row: (row.metric, row.chunk_id))
 
         return [
             RetrievedChunk(
@@ -587,10 +636,12 @@ class HybridRetriever:
                     account_id,
                     as_of,
                     as_of,
+                    vector_literal,
                     branch_limit,
                 ),
             )
             vector_rows = [_row_to_candidate(row) for row in await cur.fetchall()]
+            vector_rows.sort(key=lambda row: (row.metric, row.chunk_id))
 
             if tsquery_expr is None:
                 fts_rows: list[_DbCandidateRow] = []

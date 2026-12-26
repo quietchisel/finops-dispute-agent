@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import math
+import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import httpx
 import psycopg
 import pytest
 import respx
 from evals.run_rag_eval import DEFAULT_CASES_PATH, run_eval
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import AsyncConnectionPool
 from pydantic import Field, SecretStr
@@ -33,15 +36,19 @@ from finops_agent.rag.ingest import (
     load_policy_corpus,
     prepare_policy_chunks,
 )
-from finops_agent.rag.retriever import HybridRetriever, RetrievalRequest
+from finops_agent.rag.retriever import VECTOR_SEARCH_SQL, HybridRetriever, RetrievalRequest
 from finops_agent.rag.tokenizer import FinOpsTokenizer
+from finops_agent.rag.vectors import format_vector_literal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_PATH = REPO_ROOT / "data" / "policies" / "finops_policies_v1.json"
 EMBED_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 EMBED_ENDPOINT = f"{EMBED_BASE_URL}/embeddings"
 RERANK_ENDPOINT = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
-VALID_TEST_KEY = "sk-integration-mock-key-0001"
+
+
+def _ephemeral_test_key() -> str:
+    return f"sk-integration-{secrets.token_hex(12)}"
 
 
 class _IntegrationEnv(BaseSettings):
@@ -73,6 +80,17 @@ def _conninfo(env: _IntegrationEnv, *, user: str, password: str) -> str:
         user=user,
         password=password,
         connect_timeout=5,
+    )
+
+
+def _plan_contains_index(plan_node: dict[str, Any], index_name: str) -> bool:
+    if plan_node.get("Index Name") == index_name:
+        return True
+    children = cast(list[Any], plan_node.get("Plans", []))
+    return any(
+        _plan_contains_index(cast(dict[str, Any], child), index_name)
+        for child in children
+        if isinstance(child, dict)
     )
 
 
@@ -154,7 +172,9 @@ async def test_hybrid_retriever_acl_and_temporal_prefilter_matrix(tmp_path: Path
         with psycopg.connect(admin_dsn, autocommit=False) as admin_conn:
             ingest_policy_chunks(admin_conn, prepared)
 
-        async with AsyncConnectionPool(conninfo=agent_dsn, min_size=1, max_size=4) as agent_pool:
+        async with AsyncConnectionPool(
+            conninfo=agent_dsn, min_size=1, max_size=4, open=False
+        ) as agent_pool:
             retriever = HybridRetriever(
                 pool=agent_pool,
                 tokenizer=tokenizer,
@@ -176,6 +196,9 @@ async def test_hybrid_retriever_acl_and_temporal_prefilter_matrix(tmp_path: Path
                     top_k=5,
                 )
             )
+            assert res_global.retrieval_mode == "hybrid_rrf"
+            assert res_global.rerank_degraded is False
+            assert res_global.fallback_reason is None
             global_ids = {c.chunk_id for c in res_global.chunks}
             assert "FINOPS-TENANT-101:v1:c0" not in global_ids
             assert "FINOPS-TENANT-202:v1:c0" not in global_ids
@@ -291,7 +314,7 @@ async def test_hybrid_retriever_acl_and_temporal_prefilter_matrix(tmp_path: Path
 async def test_hnsw_filter_starvation_recovered_by_iterative_scan_under_agent_app(
     tmp_path: Path,
 ) -> None:
-    """Insert 70+ closer noise rows (expired / other-tenant / high-clearance) and 1 valid target."""
+    """Prove HNSW index usage via EXPLAIN, starvation with iterative_scan=off, and recovery."""
     env = _IntegrationEnv()
     admin_dsn = _conninfo(
         env, user=env.superuser, password=env.superuser_password.get_secret_value()
@@ -370,14 +393,9 @@ async def test_hnsw_filter_starvation_recovered_by_iterative_scan_under_agent_ap
         with psycopg.connect(admin_dsn, autocommit=True) as admin_conn, admin_conn.cursor() as cur:
             cur.execute("ANALYZE rag.policy_chunks")
 
-        async with AsyncConnectionPool(conninfo=agent_dsn, min_size=1, max_size=4) as agent_pool:
-            retriever = HybridRetriever(
-                pool=agent_pool,
-                tokenizer=tokenizer,
-                embedding_client=_ConstantVectorEmbedder(query_vec),
-                rerank_client=None,
-                iterative_scan="relaxed_order",
-            )
+        async with AsyncConnectionPool(
+            conninfo=agent_dsn, min_size=1, max_size=4, open=False
+        ) as agent_pool:
             req = RetrievalRequest(
                 query="完全不命中FTS词项的向量召回探测",
                 account_id=101,
@@ -385,17 +403,72 @@ async def test_hnsw_filter_starvation_recovered_by_iterative_scan_under_agent_ap
                 as_of=now,
                 top_k=5,
             )
+            vec_literal = format_vector_literal(
+                query_vec, expected_dimensions=DEFAULT_EMBEDDING_DIMENSIONS
+            )
+
+            # 1. Verify via EXPLAIN (FORMAT JSON) on a clean transaction that PG16
+            #    ACTUALLY scans idx_rag_policy_chunks_embedding_hnsw.
+            async with agent_pool.connection() as explain_conn:
+                async with explain_conn.transaction(), explain_conn.cursor() as cur:
+                    await cur.execute("SET LOCAL enable_seqscan = off")
+                    await cur.execute("SET LOCAL enable_bitmapscan = off")
+                    await cur.execute("SET LOCAL enable_sort = off")
+                    await cur.execute("SET LOCAL hnsw.iterative_scan = off")
+                    await cur.execute(
+                        sql.SQL("EXPLAIN (FORMAT JSON) ") + sql.SQL(VECTOR_SEARCH_SQL),
+                        (vec_literal, 1, 101, now, now, vec_literal, 5),
+                    )
+                    explain_row = await cur.fetchone()
+                assert explain_row is not None
+                plan_root = explain_row[0][0]["Plan"]
+                assert _plan_contains_index(plan_root, "idx_rag_policy_chunks_embedding_hnsw"), (
+                    f"Expected HNSW index scan in EXPLAIN plan, got: {plan_root}"
+                )
+
+            starved_retriever = HybridRetriever(
+                pool=agent_pool,
+                tokenizer=tokenizer,
+                embedding_client=_ConstantVectorEmbedder(query_vec),
+                rerank_client=None,
+                iterative_scan="off",
+            )
+            recovered_retriever = HybridRetriever(
+                pool=agent_pool,
+                tokenizer=tokenizer,
+                embedding_client=_ConstantVectorEmbedder(query_vec),
+                rerank_client=None,
+                iterative_scan="relaxed_order",
+            )
 
             async with agent_pool.connection() as conn:
-                # Force planner to exercise the HNSW index with iterative scan.
-                async with conn.cursor() as cur:
-                    await cur.execute("SET enable_seqscan = off")
-                vec_only = await retriever.retrieve_vector_only_with_connection(conn, req)
-                hybrid_res = await retriever.retrieve_with_connection(conn, req)
+                try:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SET enable_seqscan = off")
+                        await cur.execute("SET enable_bitmapscan = off")
+                        await cur.execute("SET enable_sort = off")
+
+                    # 2. Negative control: iterative_scan="off" starves STARVATION-TARGET.
+                    starved_vec = await starved_retriever.retrieve_vector_only_with_connection(
+                        conn, req
+                    )
+                    assert "STARVATION-TARGET:v1:c0" not in [c.chunk_id for c in starved_vec]
+
+                    # 3. Positive recovery: iterative_scan="relaxed_order" retrieves target under agent_app.
+                    vec_only = await recovered_retriever.retrieve_vector_only_with_connection(
+                        conn, req
+                    )
+                    hybrid_res = await recovered_retriever.retrieve_with_connection(conn, req)
+                finally:
+                    async with conn.cursor() as cur:
+                        await cur.execute("RESET enable_seqscan")
+                        await cur.execute("RESET enable_bitmapscan")
+                        await cur.execute("RESET enable_sort")
 
             assert "STARVATION-TARGET:v1:c0" in [c.chunk_id for c in vec_only]
             assert "STARVATION-TARGET:v1:c0" in [c.chunk_id for c in hybrid_res.chunks]
-            # Verify zero noise rows leaked.
+            assert hybrid_res.retrieval_mode == "hybrid_rrf"
+            assert hybrid_res.rerank_degraded is False
             for chunk in hybrid_res.chunks:
                 assert not chunk.chunk_id.startswith("STARVATION-NOISE-")
     finally:
@@ -416,6 +489,7 @@ async def test_hybrid_retriever_end_to_end_modes_and_offline_eval_on_live_pg16(
         env, user=env.superuser, password=env.superuser_password.get_secret_value()
     )
     agent_dsn = _conninfo(env, user=env.agent_user, password=env.agent_password.get_secret_value())
+    test_api_key = _ephemeral_test_key()
 
     run_migrations(conninfo=admin_dsn, migrations_dir=resolve_migrations_dir())
 
@@ -429,11 +503,47 @@ async def test_hybrid_retriever_end_to_end_modes_and_offline_eval_on_live_pg16(
         with psycopg.connect(admin_dsn, autocommit=False) as admin_conn:
             ingest_policy_chunks(admin_conn, prepared)
 
-        async with AsyncConnectionPool(conninfo=agent_dsn, min_size=1, max_size=4) as agent_pool:
+        async with AsyncConnectionPool(
+            conninfo=agent_dsn, min_size=1, max_size=4, open=False
+        ) as agent_pool:
             offline_embedder = _TokenizedHashAsyncEmbedder(
                 tokenizer=tokenizer, dimensions=DEFAULT_EMBEDDING_DIMENSIONS
             )
             now_2026 = datetime(2026, 12, 25, tzinfo=UTC)
+
+            # 0. Intentional unconfigured modes report rerank_degraded=False.
+            fts_only_retriever = HybridRetriever(
+                pool=agent_pool,
+                tokenizer=tokenizer,
+                embedding_client=None,
+                rerank_client=None,
+            )
+            fts_only_res = await fts_only_retriever.retrieve(
+                RetrievalRequest(
+                    query="信用卡盗刷 72小时 挂失",
+                    account_id=None,
+                    caller_clearance=1,
+                    as_of=now_2026,
+                    top_k=3,
+                )
+            )
+            assert fts_only_res.retrieval_mode == "fts_only"
+            assert fts_only_res.rerank_degraded is False
+            assert fts_only_res.fallback_reason is None
+
+            empty_res = await fts_only_retriever.retrieve(
+                RetrievalRequest(
+                    query="   \x00\t  ",
+                    account_id=None,
+                    caller_clearance=1,
+                    as_of=now_2026,
+                    top_k=3,
+                )
+            )
+            assert empty_res.retrieval_mode == "fts_only"
+            assert empty_res.rerank_degraded is False
+            assert empty_res.fallback_reason is None
+            assert empty_res.chunks == []
 
             # 1. hybrid_reranked mode (mocked DashScopeRerankClient promotes index 1 to #1).
             with respx.mock(assert_all_called=True) as mock:
@@ -455,7 +565,7 @@ async def test_hybrid_retriever_end_to_end_modes_and_offline_eval_on_live_pg16(
                         http_client=http_client,
                         base_url=RERANK_ENDPOINT,
                         model="gte-rerank-v2",
-                        api_key=VALID_TEST_KEY,
+                        api_key=test_api_key,
                     )
                     retriever = HybridRetriever(
                         pool=agent_pool,
@@ -488,7 +598,7 @@ async def test_hybrid_retriever_end_to_end_modes_and_offline_eval_on_live_pg16(
                         http_client=http_client,
                         base_url=RERANK_ENDPOINT,
                         model="gte-rerank-v2",
-                        api_key=VALID_TEST_KEY,
+                        api_key=test_api_key,
                     )
                     retriever = HybridRetriever(
                         pool=agent_pool,
@@ -524,7 +634,7 @@ async def test_hybrid_retriever_end_to_end_modes_and_offline_eval_on_live_pg16(
                         http_client=http_client,
                         base_url=EMBED_BASE_URL,
                         model="text-embedding-v3",
-                        api_key=VALID_TEST_KEY,
+                        api_key=test_api_key,
                         dimensions=DEFAULT_EMBEDDING_DIMENSIONS,
                         max_retries=0,
                         circuit_breaker=breaker,
@@ -584,7 +694,24 @@ async def test_hybrid_retriever_end_to_end_modes_and_offline_eval_on_live_pg16(
         assert eval_report.passed is True
         for strategy_metrics in eval_report.strategies.values():
             assert strategy_metrics.acl_violations == 0
+            assert strategy_metrics.degradation_rate == 0.0
         assert eval_report.strategies["hybrid_rrf"].recall_at_5 >= 0.85
+
+        # 5. Live eval stub-vector guard rejects offline stub vectors in rag.policy_chunks.
+        live_settings_kwargs: dict[str, Any] = {
+            "_env_file": None,
+            "EMBEDDING_API_KEY": SecretStr(test_api_key),
+        }
+        with pytest.raises(ValueError, match="stub vectors"):
+            await run_eval(
+                mode="live",
+                cases_path=DEFAULT_CASES_PATH,
+                corpus_path=CORPUS_PATH,
+                settings=Settings(**live_settings_kwargs),
+                agent_conninfo=agent_dsn,
+                skip_ingest=True,
+                cache_file=str(tmp_path / "eval_live_guard.cache"),
+            )
     finally:
         with (
             psycopg.connect(admin_dsn, autocommit=True) as cleanup_conn,

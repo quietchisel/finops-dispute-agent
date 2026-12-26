@@ -1,13 +1,17 @@
 """Resilient DashScope embedding & rerank clients and 3-state circuit breaker.
 
-Implements Wave B cloud retrieval contracts:
-- Strict Pydantic v2 request/response schemas (zero raw dict leakage).
-- Deterministic 3-state ``AsyncCircuitBreaker`` (CLOSED -> OPEN -> HALF_OPEN)
-  with single-probe anti-thundering-herd locking.
-- ``DashScopeEmbeddingClient`` with <= 5.0s hard total timeout, max 1 bounded
-  retry with jitter for retryable failures only, and 0 retries for non-retryable
+Implements cloud retrieval resilience contracts:
+- Strict Pydantic v2 request/response schemas (zero raw dict leakage, strict
+  pre-coercion boolean rejection).
+- Synchronous, epoch-fenced 3-state ``AsyncCircuitBreaker``
+  (CLOSED -> OPEN -> HALF_OPEN) with single-probe anti-thundering-herd guard
+  and fallback probe lease timeout.
+- ``DashScopeEmbeddingClient`` with <= 5.0s true wall-clock timeout, max 1
+  bounded retry with jitter for non-probe retryable failures only, strictly 1
+  request (0 retries) for HALF_OPEN probes, and 0 retries for non-retryable
   client/schema errors.
-- ``DashScopeRerankClient`` with hard 3.0s timeout and 0 retries for Fail-Open.
+- ``DashScopeRerankClient`` with hard 3.0s wall-clock timeout, 0 retries for
+  Fail-Open, and secret-safe exception boundaries.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import Any, Final, Protocol, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
@@ -31,6 +35,7 @@ MAX_RERANK_TIMEOUT_SECONDS: Final[float] = 3.0
 DEFAULT_RETRY_BASE_DELAY_SECONDS: Final[float] = 0.25
 DEFAULT_CIRCUIT_FAILURE_THRESHOLD: Final[int] = 3
 DEFAULT_CIRCUIT_COOLDOWN_SECONDS: Final[float] = 30.0
+DEFAULT_CIRCUIT_PROBE_TIMEOUT_SECONDS: Final[float] = 10.0
 
 _PLACEHOLDER_PREFIXES: Final[tuple[str, ...]] = (
     "replace_with_",
@@ -120,6 +125,24 @@ class EmbeddingDatum(BaseModel):
     index: int = Field(ge=0)
     embedding: list[float]
 
+    @field_validator("index", mode="before")
+    @classmethod
+    def _reject_bool_index(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("index must be an int, not bool.")
+        return value
+
+    @field_validator("embedding", mode="before")
+    @classmethod
+    def _reject_bool_embedding_elements(cls, value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            items = cast(Sequence[Any], value)
+            for idx, elem in enumerate(items):
+                if isinstance(elem, bool):
+                    raise ValueError(f"Embedding element at index {idx} must be float, not bool.")
+            return items
+        return value
+
 
 class EmbeddingResponse(BaseModel):
     """Validated envelope returned by OpenAI-compatible ``/embeddings``."""
@@ -134,7 +157,7 @@ class EmbeddingResponse(BaseModel):
         expected_count: int,
         expected_dimensions: int,
     ) -> list[list[float]]:
-        """Validate response item count, indices, dimensions, and finite floats."""
+        """Validate response item count, indices, dimensions, and finite non-zero floats."""
         if len(self.data) != expected_count:
             raise ValueError(
                 f"Embedding response vector count mismatch: expected {expected_count}, "
@@ -193,11 +216,23 @@ class RerankResultItem(BaseModel):
     index: int = Field(ge=0)
     relevance_score: float
 
+    @field_validator("index", mode="before")
+    @classmethod
+    def _reject_bool_index(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("index must be an int, not bool.")
+        return value
+
+    @field_validator("relevance_score", mode="before")
+    @classmethod
+    def _reject_bool_score(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("relevance_score must be a float, not bool.")
+        return value
+
     @field_validator("relevance_score")
     @classmethod
     def _validate_finite_score(cls, value: float) -> float:
-        if isinstance(value, bool):
-            raise ValueError("relevance_score must be a float, not bool.")
         if not math.isfinite(value):
             raise ValueError(f"relevance_score must be finite, got {value!r}.")
         return float(value)
@@ -266,28 +301,38 @@ class AsyncRerankProvider(Protocol):
 
 
 class AsyncCircuitBreaker:
-    """Pure-Python 3-state async circuit breaker with single-probe Half-Open guard."""
+    """Synchronous, epoch-fenced 3-state circuit breaker safe under single-threaded asyncio.
+
+    All state transitions are intentionally synchronous (zero ``await`` points) so
+    transitions and ``finally:`` probe releases are atomic and cannot be interrupted
+    by ``asyncio.CancelledError``.
+    """
 
     def __init__(
         self,
         *,
         failure_threshold: int = DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
         cooldown_seconds: float = DEFAULT_CIRCUIT_COOLDOWN_SECONDS,
+        probe_timeout_seconds: float = DEFAULT_CIRCUIT_PROBE_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if failure_threshold < 1:
             raise ValueError("failure_threshold must be >= 1.")
         if not math.isfinite(cooldown_seconds) or cooldown_seconds <= 0:
             raise ValueError("cooldown_seconds must be a positive finite number.")
+        if not math.isfinite(probe_timeout_seconds) or probe_timeout_seconds <= 0:
+            raise ValueError("probe_timeout_seconds must be a positive finite number.")
 
         self._failure_threshold = failure_threshold
         self._cooldown_seconds = cooldown_seconds
+        self._probe_timeout_seconds = probe_timeout_seconds
         self._clock = clock
-        self._lock = asyncio.Lock()
         self._state: CircuitState = CircuitState.CLOSED
         self._consecutive_failures: int = 0
         self._opened_at: float | None = None
         self._probe_in_flight: bool = False
+        self._probe_started_at: float | None = None
+        self._epoch: int = 0
 
     @property
     def state(self) -> CircuitState:
@@ -304,64 +349,121 @@ class AsyncCircuitBreaker:
     def consecutive_failures(self) -> int:
         return self._consecutive_failures
 
-    async def before_call(self) -> bool:
+    @property
+    def epoch(self) -> int:
+        """Return the monotonic transition epoch fencing stale completions."""
+        return self._epoch
+
+    def before_call(self) -> tuple[bool, int]:
         """Authorize a call or fail fast with ``CircuitOpenError``.
 
-        Returns ``True`` iff this caller acquired the exclusive ``HALF_OPEN`` probe slot.
+        Returns ``(is_probe, epoch)`` where ``is_probe`` is ``True`` iff this
+        caller acquired the exclusive ``HALF_OPEN`` probe slot.
         """
-        async with self._lock:
-            if self._state == CircuitState.CLOSED:
-                return False
+        if self._state == CircuitState.CLOSED:
+            return False, self._epoch
 
-            if self._state == CircuitState.OPEN:
-                now = self._clock()
-                if self._opened_at is None or (now - self._opened_at) < self._cooldown_seconds:
-                    raise CircuitOpenError()
-                self._state = CircuitState.HALF_OPEN
-                self._probe_in_flight = True
-                return True
-
-            # HALF_OPEN: strictly allow only 1 probe in flight.
-            if self._probe_in_flight:
-                raise CircuitOpenError(
-                    "Embedding circuit breaker HALF_OPEN probe is already in flight."
-                )
+        now = self._clock()
+        if self._state == CircuitState.OPEN:
+            if self._opened_at is None or (now - self._opened_at) < self._cooldown_seconds:
+                raise CircuitOpenError()
+            self._state = CircuitState.HALF_OPEN
+            self._epoch += 1
             self._probe_in_flight = True
-            return True
+            self._probe_started_at = now
+            return True, self._epoch
 
-    async def record_success(self, *, is_probe: bool = False) -> None:
-        """Close the circuit and reset consecutive failure counts."""
-        async with self._lock:
+        # HALF_OPEN: allow strictly 1 probe in flight unless the probe lease expired.
+        if self._probe_in_flight:
+            if (
+                self._probe_started_at is not None
+                and (now - self._probe_started_at) >= self._probe_timeout_seconds
+            ):
+                self._epoch += 1
+                self._probe_in_flight = True
+                self._probe_started_at = now
+                return True, self._epoch
+            raise CircuitOpenError(
+                "Embedding circuit breaker HALF_OPEN probe is already in flight."
+            )
+
+        self._epoch += 1
+        self._probe_in_flight = True
+        self._probe_started_at = now
+        return True, self._epoch
+
+    def record_success(self, *, is_probe: bool = False, epoch: int | None = None) -> None:
+        """Close the circuit on valid epoch completion and reset failure counts."""
+        if epoch is not None and epoch != self._epoch:
+            return
+        if self._state == CircuitState.OPEN:
+            return
+        if self._state == CircuitState.HALF_OPEN:
+            if not is_probe:
+                return
             self._state = CircuitState.CLOSED
             self._consecutive_failures = 0
             self._opened_at = None
-            if is_probe or self._probe_in_flight:
-                self._probe_in_flight = False
+            self._probe_in_flight = False
+            self._probe_started_at = None
+            self._epoch += 1
+            return
 
-    async def record_retryable_failure(self, *, is_probe: bool = False) -> None:
+        # CLOSED state
+        if is_probe:
+            return
+        self._consecutive_failures = 0
+        self._opened_at = None
+
+    def record_retryable_failure(
+        self,
+        *,
+        is_probe: bool = False,
+        epoch: int | None = None,
+    ) -> None:
         """Record a retryable upstream failure, opening or re-opening the circuit as needed."""
-        async with self._lock:
-            if is_probe or self._state == CircuitState.HALF_OPEN:
-                self._state = CircuitState.OPEN
-                self._opened_at = self._clock()
-                self._probe_in_flight = False
-                self._consecutive_failures = max(
-                    self._consecutive_failures + 1,
-                    self._failure_threshold,
-                )
+        if epoch is not None and epoch != self._epoch:
+            return
+        if self._state == CircuitState.OPEN:
+            return
+        if self._state == CircuitState.HALF_OPEN:
+            if not is_probe:
                 return
+            self._state = CircuitState.OPEN
+            self._opened_at = self._clock()
+            self._probe_in_flight = False
+            self._probe_started_at = None
+            self._consecutive_failures = max(
+                self._consecutive_failures + 1,
+                self._failure_threshold,
+            )
+            self._epoch += 1
+            return
 
-            self._consecutive_failures += 1
-            if self._consecutive_failures >= self._failure_threshold:
-                self._state = CircuitState.OPEN
-                self._opened_at = self._clock()
+        # CLOSED state
+        if is_probe:
+            return
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self._failure_threshold:
+            self._state = CircuitState.OPEN
+            self._opened_at = self._clock()
+            self._epoch += 1
 
-    async def release_probe_without_tripping(self, *, is_probe: bool) -> None:
+    def release_probe_without_tripping(
+        self,
+        *,
+        is_probe: bool,
+        epoch: int | None = None,
+    ) -> None:
         """Release an acquired HALF_OPEN probe slot without mutating CLOSED failure count."""
         if not is_probe:
             return
-        async with self._lock:
+        if epoch is not None and epoch != self._epoch:
+            return
+        if self._state == CircuitState.HALF_OPEN:
             self._probe_in_flight = False
+            self._probe_started_at = None
+            self._epoch += 1
 
 
 def _is_retryable_status(status_code: int) -> bool:
@@ -445,53 +547,72 @@ class DashScopeEmbeddingClient:
             "Content-Type": "application/json",
         }
 
-        is_probe = await self._circuit_breaker.before_call()
+        is_probe = False
+        epoch: int | None = None
         outcome_recorded = False
-        deadline = self._clock() + self._timeout_seconds
-        max_attempts = 1 + self._max_retries
+        had_retryable_failure = False
 
         try:
+            is_probe, epoch = self._circuit_breaker.before_call()
+            deadline = self._clock() + self._timeout_seconds
+            # HALF_OPEN probe executes strictly 1 upstream request (zero retry).
+            max_attempts = 1 if is_probe else (1 + self._max_retries)
+
             last_retryable_reason = "embedding_service_unavailable"
             last_retryable_message = "DashScope embedding service unavailable."
 
             for attempt in range(max_attempts):
                 remaining = deadline - self._clock()
                 if remaining <= 0.0:
+                    had_retryable_failure = True
                     last_retryable_reason = "embedding_service_unavailable"
                     last_retryable_message = "DashScope embedding exceeded total timeout budget."
                     break
 
                 try:
-                    response = await self._http_client.post(
-                        self._endpoint_url,
-                        json=payload.model_dump(),
-                        headers=headers,
-                        timeout=httpx.Timeout(remaining),
-                    )
-                except httpx.TimeoutException:
+                    async with asyncio.timeout(remaining):
+                        response = await self._http_client.post(
+                            self._endpoint_url,
+                            json=payload.model_dump(),
+                            headers=headers,
+                            timeout=httpx.Timeout(remaining),
+                        )
+                except (TimeoutError, httpx.TimeoutException):
+                    had_retryable_failure = True
                     last_retryable_reason = "embedding_service_unavailable"
                     last_retryable_message = "DashScope embedding request timed out."
                 except httpx.TransportError:
+                    had_retryable_failure = True
                     last_retryable_reason = "embedding_service_unavailable"
                     last_retryable_message = "DashScope embedding transport error."
                 else:
                     if response.status_code == 200:
-                        vectors = self._parse_and_validate_response(
-                            response,
-                            expected_count=len(payload.input),
-                        )
-                        await self._circuit_breaker.record_success(is_probe=is_probe)
+                        try:
+                            vectors = self._parse_and_validate_response(
+                                response,
+                                expected_count=len(payload.input),
+                            )
+                        except EmbeddingUnavailableError:
+                            self._circuit_breaker.release_probe_without_tripping(
+                                is_probe=is_probe,
+                                epoch=epoch,
+                            )
+                            outcome_recorded = True
+                            raise
+                        self._circuit_breaker.record_success(is_probe=is_probe, epoch=epoch)
                         outcome_recorded = True
                         return vectors
 
                     if _is_retryable_status(response.status_code):
+                        had_retryable_failure = True
                         last_retryable_reason = "embedding_service_unavailable"
                         last_retryable_message = (
                             f"DashScope embedding returned retryable HTTP {response.status_code}."
                         )
                     else:
-                        await self._circuit_breaker.release_probe_without_tripping(
-                            is_probe=is_probe
+                        self._circuit_breaker.release_probe_without_tripping(
+                            is_probe=is_probe,
+                            epoch=epoch,
                         )
                         outcome_recorded = True
                         raise EmbeddingUnavailableError(
@@ -505,21 +626,27 @@ class DashScopeEmbeddingClient:
                     if remaining_after <= 0.0:
                         break
                     jitter = max(0.0, self._jitter_fn(0.0, self._retry_base_delay_seconds * 0.5))
-                    delay = min(self._retry_base_delay_seconds + jitter, remaining_after)
-                    if delay > 0.0:
-                        await self._sleep_fn(delay)
+                    retry_delay = self._retry_base_delay_seconds + jitter
+                    if retry_delay >= remaining_after:
+                        break
+                    if retry_delay > 0.0:
+                        await self._sleep_fn(retry_delay)
 
-            await self._circuit_breaker.record_retryable_failure(is_probe=is_probe)
+            self._circuit_breaker.record_retryable_failure(is_probe=is_probe, epoch=epoch)
             outcome_recorded = True
             raise EmbeddingUnavailableError(last_retryable_message, reason=last_retryable_reason)
-        except EmbeddingUnavailableError:
-            if not outcome_recorded:
-                await self._circuit_breaker.release_probe_without_tripping(is_probe=is_probe)
-                outcome_recorded = True
-            raise
         finally:
             if not outcome_recorded:
-                await self._circuit_breaker.release_probe_without_tripping(is_probe=is_probe)
+                if had_retryable_failure:
+                    self._circuit_breaker.record_retryable_failure(
+                        is_probe=is_probe,
+                        epoch=epoch,
+                    )
+                else:
+                    self._circuit_breaker.release_probe_without_tripping(
+                        is_probe=is_probe,
+                        epoch=epoch,
+                    )
 
     def _parse_and_validate_response(
         self,
@@ -529,11 +656,11 @@ class DashScopeEmbeddingClient:
     ) -> list[list[float]]:
         try:
             raw_json = response.json()
-        except json.JSONDecodeError as exc:
+        except json.JSONDecodeError:
             raise EmbeddingUnavailableError(
                 "DashScope embedding returned malformed JSON.",
                 reason="embedding_invalid_response",
-            ) from exc
+            ) from None
 
         try:
             parsed = EmbeddingResponse.model_validate(raw_json)
@@ -541,11 +668,17 @@ class DashScopeEmbeddingClient:
                 expected_count=expected_count,
                 expected_dimensions=self._dimensions,
             )
-        except (ValidationError, ValueError) as exc:
+        except ValidationError as exc:
+            raise EmbeddingUnavailableError(
+                "DashScope embedding returned invalid response schema "
+                f"({exc.error_count()} validation error(s)).",
+                reason="embedding_invalid_response",
+            ) from None
+        except ValueError as exc:
             raise EmbeddingUnavailableError(
                 f"DashScope embedding returned invalid response payload: {exc}",
                 reason="embedding_invalid_response",
-            ) from exc
+            ) from None
 
 
 class DashScopeRerankClient:
@@ -604,22 +737,23 @@ class DashScopeRerankClient:
         }
 
         try:
-            response = await self._http_client.post(
-                self._endpoint_url,
-                json=payload.model_dump(),
-                headers=headers,
-                timeout=httpx.Timeout(self._timeout_seconds),
-            )
-        except httpx.TimeoutException as exc:
+            async with asyncio.timeout(self._timeout_seconds):
+                response = await self._http_client.post(
+                    self._endpoint_url,
+                    json=payload.model_dump(),
+                    headers=headers,
+                    timeout=httpx.Timeout(self._timeout_seconds),
+                )
+        except (TimeoutError, httpx.TimeoutException):
             raise RerankUnavailableError(
                 "DashScope rerank request timed out.",
                 reason="rerank_timeout",
-            ) from exc
-        except httpx.TransportError as exc:
+            ) from None
+        except httpx.TransportError:
             raise RerankUnavailableError(
                 "DashScope rerank transport error.",
                 reason="rerank_http_error",
-            ) from exc
+            ) from None
 
         if response.status_code != 200:
             raise RerankUnavailableError(
@@ -629,11 +763,11 @@ class DashScopeRerankClient:
 
         try:
             raw_json = response.json()
-        except json.JSONDecodeError as exc:
+        except json.JSONDecodeError:
             raise RerankUnavailableError(
                 "DashScope rerank returned malformed JSON.",
                 reason="rerank_invalid_response",
-            ) from exc
+            ) from None
 
         try:
             parsed = RerankResponse.model_validate(raw_json)
@@ -641,8 +775,14 @@ class DashScopeRerankClient:
                 document_count=len(documents),
                 top_n=effective_top_n,
             )
-        except (ValidationError, ValueError) as exc:
+        except ValidationError as exc:
+            raise RerankUnavailableError(
+                "DashScope rerank returned invalid response schema "
+                f"({exc.error_count()} validation error(s)).",
+                reason="rerank_invalid_response",
+            ) from None
+        except ValueError as exc:
             raise RerankUnavailableError(
                 f"DashScope rerank returned invalid response payload: {exc}",
                 reason="rerank_invalid_response",
-            ) from exc
+            ) from None

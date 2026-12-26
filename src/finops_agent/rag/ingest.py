@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LIVE_MAX_CHUNKS = 50
 _LIVE_EMBEDDING_BATCH_SIZE = 10
+MAX_PG_BIGINT = 9_223_372_036_854_775_807
 
 _UPSERT_POLICY_CHUNK_SQL = """
 INSERT INTO rag.policy_chunks (
@@ -88,9 +89,16 @@ class PolicyDocumentRecord(BaseModel):
     effective_from: datetime
     effective_to: datetime | None = None
     is_active: bool = True
-    account_id: int | None = Field(default=None, ge=0)
+    account_id: int | None = Field(default=None, ge=0, le=MAX_PG_BIGINT)
     clearance_level: int = Field(default=1, ge=0, le=32767)
     content: str = Field(min_length=1)
+
+    @field_validator("chunk_index", "account_id", "clearance_level", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Integer field must not be a bool.")
+        return value
 
     @field_validator("doc_id", "policy_version")
     @classmethod
@@ -141,11 +149,18 @@ class PreparedPolicyChunk(BaseModel):
     effective_from: datetime
     effective_to: datetime | None = None
     is_active: bool = True
-    account_id: int | None = Field(default=None, ge=0)
+    account_id: int | None = Field(default=None, ge=0, le=MAX_PG_BIGINT)
     clearance_level: int = Field(default=1, ge=0, le=32767)
     content: str = Field(min_length=1)
     tokenized_content: str = Field(min_length=1)
     embedding: list[float]
+
+    @field_validator("chunk_index", "account_id", "clearance_level", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Integer field must not be a bool.")
+        return value
 
     @field_validator("content", "tokenized_content")
     @classmethod

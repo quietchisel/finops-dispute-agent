@@ -30,6 +30,9 @@ def validate_embedding(
         if not math.isfinite(as_float):
             raise ValueError(f"Embedding element at index {idx} is non-finite: {value!r}.")
         validated.append(as_float)
+
+    if sum(val * val for val in validated) <= 0.0:
+        raise ValueError("Embedding vector must have non-zero norm.")
     return validated
 
 

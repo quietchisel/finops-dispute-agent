@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS rag.policy_chunks (
     content TEXT NOT NULL,
     tokenized_content TEXT NOT NULL,
     tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', tokenized_content)) STORED,
-    embedding vector(1024) NOT NULL,
+    embedding public.vector(1024) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (effective_to IS NULL OR effective_to > effective_from),

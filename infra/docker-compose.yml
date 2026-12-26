@@ -240,7 +240,7 @@ services:
       RERANK_BASE_URL: ${RERANK_BASE_URL:-https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}
       RERANK_MODEL: ${RERANK_MODEL:-gte-rerank-v2}
       RERANK_API_KEY: ${RERANK_API_KEY:-}
-      JIEBA_CACHE_FILE: ${JIEBA_CACHE_FILE:-/tmp/finops_jieba.cache}
+      JIEBA_CACHE_FILE: ${JIEBA_CACHE_FILE:-/app/jieba.cache}
     ports:
       - "127.0.0.1:${AGENT_PORT:-8000}:8000"
     networks:

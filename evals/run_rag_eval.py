@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import sys
 from collections.abc import Sequence
 from datetime import datetime
@@ -30,6 +31,7 @@ from finops_agent.rag.clients import (
 )
 from finops_agent.rag.ingest import (
     DEFAULT_EMBEDDING_DIMENSIONS,
+    MAX_PG_BIGINT,
     DeterministicHashEmbedder,
     ingest_policy_chunks,
     load_policy_corpus,
@@ -44,6 +46,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES_PATH = REPO_ROOT / "evals" / "rag_eval_cases.json"
 DEFAULT_CORPUS_PATH = REPO_ROOT / "data" / "policies" / "finops_policies_v1.json"
 DEFAULT_MIN_RECALL_AT_5 = 0.85
+DEFAULT_MAX_DEGRADATION_RATE = 0.0
+_STUB_VECTOR_COSINE_THRESHOLD = 0.999
 
 
 class RagEvalCase(BaseModel):
@@ -54,11 +58,18 @@ class RagEvalCase(BaseModel):
     case_id: str = Field(min_length=1)
     description: str = Field(min_length=1)
     query: str = Field(min_length=1)
-    account_id: int | None = Field(default=None, ge=0)
+    account_id: int | None = Field(default=None, ge=0, le=MAX_PG_BIGINT)
     caller_clearance: int = Field(default=1, ge=0, le=32767)
     as_of: datetime
     expected_chunk_ids: list[str] = Field(min_length=1)
     forbidden_chunk_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("account_id", "caller_clearance", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Integer field must not be a bool.")
+        return value
 
     @field_validator("as_of")
     @classmethod
@@ -108,6 +119,7 @@ class EvalReport(BaseModel):
     cases_path: str
     corpus_path: str
     min_recall_at_5: float
+    max_degradation_rate: float = DEFAULT_MAX_DEGRADATION_RATE
     passed: bool
     strategies: dict[str, StrategyMetrics]
 
@@ -143,6 +155,81 @@ def load_eval_cases(cases_path: Path) -> list[RagEvalCase]:
     if not isinstance(raw_data, list) or not raw_data:
         raise ValueError("Eval cases JSON must be a non-empty list.")
     return [RagEvalCase.model_validate(item) for item in cast(list[Any], raw_data)]
+
+
+def _parse_pg_vector_text(vector_text: str) -> list[float]:
+    stripped = vector_text.strip()
+    if not (stripped.startswith("[") and stripped.endswith("]")):
+        raise ValueError("Unexpected pgvector text representation.")
+    inner = stripped[1:-1].strip()
+    if not inner:
+        return []
+    return [float(part) for part in inner.split(",")]
+
+
+def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    if len(vec_a) != len(vec_b) or not vec_a:
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+async def _verify_live_corpus_alignment(
+    agent_pool: AsyncConnectionPool[Any],
+    *,
+    cases: Sequence[RagEvalCase],
+    dimensions: int,
+    skip_ingest: bool,
+    embedding_model: str,
+) -> None:
+    """Guard ``--mode live`` against missing corpus rows or offline stub vectors."""
+    if skip_ingest:
+        logger.warning(
+            "Running --mode live with --skip-ingest; assuming rag.policy_chunks was already "
+            "ingested with live model '%s'.",
+            embedding_model,
+        )
+
+    expected_ids = sorted({cid for case in cases for cid in case.expected_chunk_ids})
+    async with agent_pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT chunk_id, tokenized_content, embedding::text
+            FROM rag.policy_chunks
+            WHERE chunk_id = ANY(%s)
+            ORDER BY chunk_id ASC
+            """,
+            (expected_ids,),
+        )
+        rows = await cur.fetchall()
+
+    present_ids = {str(row[0]) for row in rows}
+    missing_ids = [cid for cid in expected_ids if cid not in present_ids]
+    if missing_ids:
+        raise ValueError(
+            f"Live eval corpus alignment failed: {len(missing_ids)} expected chunk(s) missing "
+            f"from rag.policy_chunks (first missing: {missing_ids[0]}). "
+            "Run 'python -m finops_agent.rag.ingest --mode live --corpus ...' first."
+        )
+
+    stub_embedder = DeterministicHashEmbedder(dimensions=dimensions)
+    for row in rows[:3]:
+        chunk_id = str(row[0])
+        tokenized_content = str(row[1])
+        stored_vec = _parse_pg_vector_text(str(row[2]))
+        if len(stored_vec) != dimensions:
+            continue
+        stub_vec = stub_embedder.embed_text(tokenized_content)
+        if _cosine_similarity(stored_vec, stub_vec) >= _STUB_VECTOR_COSINE_THRESHOLD:
+            raise ValueError(
+                f"Live eval aborted: chunk '{chunk_id}' in rag.policy_chunks holds offline "
+                "DeterministicHashEmbedder stub vectors instead of live cloud embeddings. "
+                "Re-ingest with 'python -m finops_agent.rag.ingest --mode live --corpus ...'."
+            )
 
 
 def _score_case(
@@ -231,6 +318,7 @@ async def run_eval(
     cases_path: Path = DEFAULT_CASES_PATH,
     corpus_path: Path = DEFAULT_CORPUS_PATH,
     min_recall_at_5: float = DEFAULT_MIN_RECALL_AT_5,
+    max_degradation_rate: float = DEFAULT_MAX_DEGRADATION_RATE,
     settings: Settings | None = None,
     admin_conninfo: str | None = None,
     agent_conninfo: str | None = None,
@@ -238,6 +326,9 @@ async def run_eval(
     cache_file: str | None = None,
 ) -> EvalReport:
     """Execute golden RAG evaluation against live PG16 under least-privilege ``agent_app``."""
+    if not math.isfinite(max_degradation_rate) or not (0.0 <= max_degradation_rate <= 1.0):
+        raise ValueError("max_degradation_rate must be in [0.0, 1.0].")
+
     resolved_settings = settings or Settings()
     cases = load_eval_cases(cases_path)
     tokenizer = FinOpsTokenizer(cache_file=cache_file or resolved_settings.jieba_cache_file)
@@ -346,6 +437,13 @@ async def run_eval(
                 raise ValueError(
                     "Live eval requires a non-placeholder EMBEDDING_API_KEY environment variable."
                 )
+            await _verify_live_corpus_alignment(
+                agent_pool,
+                cases=cases,
+                dimensions=resolved_settings.embedding_dimensions,
+                skip_ingest=skip_ingest,
+                embedding_model=resolved_settings.embedding_model,
+            )
             async with httpx.AsyncClient() as http_client:
                 embedding_client = DashScopeEmbeddingClient(
                     http_client=http_client,
@@ -395,14 +493,22 @@ async def run_eval(
                 primary_strategy = "hybrid_live"
 
     total_acl_violations = sum(metric.acl_violations for metric in strategies.values())
-    primary_recall_at_5 = strategies[primary_strategy].recall_at_5
-    passed = total_acl_violations == 0 and primary_recall_at_5 >= min_recall_at_5
+    primary_metrics = strategies[primary_strategy]
+    degradation_ok = (
+        True if mode == "offline" else primary_metrics.degradation_rate <= max_degradation_rate
+    )
+    passed = (
+        total_acl_violations == 0
+        and primary_metrics.recall_at_5 >= min_recall_at_5
+        and degradation_ok
+    )
 
     return EvalReport(
         mode=mode,
         cases_path=str(cases_path),
         corpus_path=str(corpus_path),
         min_recall_at_5=min_recall_at_5,
+        max_degradation_rate=max_degradation_rate,
         passed=passed,
         strategies=strategies,
     )
@@ -412,7 +518,8 @@ def format_summary_table(report: EvalReport) -> str:
     """Format a compact human-readable metrics table."""
     lines = [
         f"RAG Golden Eval ({report.mode}) — passed={report.passed} "
-        f"(min_recall@5={report.min_recall_at_5:.2f})",
+        f"(min_recall@5={report.min_recall_at_5:.2f}, "
+        f"max_degradation={report.max_degradation_rate:.1%})",
         f"{'Strategy':<14} {'Cases':>5} {'Recall@3':>9} {'Recall@5':>9} "
         f"{'MRR':>7} {'ACL Viol':>9} {'Degraded':>9}",
         "-" * 68,
@@ -455,6 +562,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Minimum Recall@5 threshold for primary strategy (default: {DEFAULT_MIN_RECALL_AT_5}).",
     )
     parser.add_argument(
+        "--max-degradation-rate",
+        type=float,
+        default=DEFAULT_MAX_DEGRADATION_RATE,
+        help=(
+            "Maximum permitted runtime degradation rate in --mode live "
+            f"(default: {DEFAULT_MAX_DEGRADATION_RATE})."
+        ),
+    )
+    parser.add_argument(
         "--skip-ingest",
         action="store_true",
         help="Skip admin corpus ingest before running offline evaluation.",
@@ -490,6 +606,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cases_path=args.cases,
                 corpus_path=args.corpus,
                 min_recall_at_5=args.min_recall_at_5,
+                max_degradation_rate=args.max_degradation_rate,
                 skip_ingest=args.skip_ingest,
                 cache_file=args.cache_file,
             ),
