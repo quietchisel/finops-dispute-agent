@@ -184,4 +184,26 @@ jobs:
           uv run --no-sync python -m finops_agent.db.migrate
 
       - name: Run unit and real PG16 integration tests
-        run: uv run --no-sync pytest -v
+        run: |
+          uv run --no-sync pytest -v --junitxml=pytest-report.xml
+          python3 - <<'PY'
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+
+          report_path = pathlib.Path("pytest-report.xml")
+          try:
+              root = ET.parse(report_path).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+              total_tests = sum(int(suite.attrib.get("tests", "0")) for suite in suites)
+              total_skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
+              if total_tests <= 0 or total_skipped > 0:
+                  print(
+                      f"CI zero-skip gate failed: tests={total_tests}, skipped={total_skipped}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"CI zero-skip gate passed: tests={total_tests}, skipped={total_skipped}")
+          finally:
+              report_path.unlink(missing_ok=True)
+          PY

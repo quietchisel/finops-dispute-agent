@@ -468,8 +468,12 @@ class PIIRedactor:
                 suffix_guard = (
                     r"(?![A-Za-z0-9])" if name[-1].isascii() and name[-1].isalnum() else ""
                 )
-                if prefix_guard or suffix_guard:
-                    pattern = re.compile(f"{prefix_guard}{re.escape(name)}{suffix_guard}")
+                has_ascii_alpha = any(ch.isascii() and ch.isalpha() for ch in name)
+                if prefix_guard or suffix_guard or has_ascii_alpha:
+                    pattern = re.compile(
+                        f"{prefix_guard}{re.escape(name)}{suffix_guard}",
+                        re.IGNORECASE,
+                    )
                     for match in pattern.finditer(text):
                         _claim(PIIType.PERSON, match.start(), match.end(), name)
                 else:
