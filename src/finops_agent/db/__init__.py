@@ -5,3 +5,19 @@ Keep this package initializer free of eager ``migrate`` imports so invoking
 """
 
 from __future__ import annotations
+
+from finops_agent.db.checkpointer import (
+    FENCING_EPOCH_KEY,
+    FENCING_JOB_ID_KEY,
+    FencedAsyncPostgresSaver,
+    FencingContext,
+    extract_fencing_context,
+)
+
+__all__ = [
+    "FENCING_EPOCH_KEY",
+    "FENCING_JOB_ID_KEY",
+    "FencedAsyncPostgresSaver",
+    "FencingContext",
+    "extract_fencing_context",
+]

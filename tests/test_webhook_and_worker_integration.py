@@ -418,6 +418,7 @@ async def test_workers_serialize_same_conversation_burst_and_parallelize_distinc
                 max_active_per_conv[conv_id] = active_per_conv[conv_id]
             try:
                 if conv_id == burst_conv:
+                    assert job.message_id is not None
                     burst_order.append(job.message_id)
                     await asyncio.sleep(0.06)
                 elif conv_id == parallel_conv_a:

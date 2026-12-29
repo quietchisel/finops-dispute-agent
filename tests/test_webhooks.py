@@ -496,6 +496,7 @@ async def test_async_worker_cancels_in_flight_job_immediately_when_heartbeat_fen
             fencing_epoch: int,
             error_message: str,
             max_attempts: int | None = None,
+            retry_delay_seconds: float = 0.0,
         ) -> bool:
             nonlocal fail_called
             fail_called = True
@@ -722,6 +723,7 @@ async def test_worker_heartbeat_fails_closed_on_persistent_db_error_before_lease
             fencing_epoch: int,
             error_message: str,
             max_attempts: int | None = None,
+            retry_delay_seconds: float = 0.0,
         ) -> bool:
             nonlocal fail_called
             fail_called = True
@@ -824,6 +826,7 @@ async def test_worker_inner_cancelled_error_fails_job_without_killing_slot() -> 
             fencing_epoch: int,
             error_message: str,
             max_attempts: int | None = None,
+            retry_delay_seconds: float = 0.0,
         ) -> bool:
             failed_ids.append(job_id)
             return True
@@ -915,6 +918,7 @@ async def test_worker_stop_awaits_fenced_job_task_cleanup_with_no_orphan() -> No
             fencing_epoch: int,
             error_message: str,
             max_attempts: int | None = None,
+            retry_delay_seconds: float = 0.0,
         ) -> bool:
             return True
 
@@ -1011,6 +1015,7 @@ async def test_worker_chained_handler_pii_and_fail_job_db_error_logs_zero_plaint
             fencing_epoch: int,
             error_message: str,
             max_attempts: int | None = None,
+            retry_delay_seconds: float = 0.0,
         ) -> bool:
             # Verify error_message passed to fail_job is already sanitized.
             assert secret_id not in error_message
