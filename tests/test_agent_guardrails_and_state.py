@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import warnings
 from typing import Any, cast
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
-from langgraph._internal._constants import CONFIG_KEY_STRICT_RESUME
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from finops_agent.agent.guardrails import (
@@ -40,14 +40,16 @@ from finops_agent.agent.state import (
 
 
 def test_strict_resume_config_key_matches_langgraph_internal_constant_without_warning() -> None:
-    assert STRICT_RESUME_CONFIG_KEY == CONFIG_KEY_STRICT_RESUME
+    internal_consts = importlib.import_module("langgraph._internal._constants")
+    expected_key = cast(str, internal_consts.CONFIG_KEY_STRICT_RESUME)
+    assert expected_key == STRICT_RESUME_CONFIG_KEY
     assert STRICT_RESUME_CONFIG_KEY == "__pregel_strict_resume"
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         from finops_agent.agent import state as _state_mod
 
-        assert _state_mod.STRICT_RESUME_CONFIG_KEY == CONFIG_KEY_STRICT_RESUME
+        assert expected_key == _state_mod.STRICT_RESUME_CONFIG_KEY
     assert not any("Deprecated" in str(w.category.__name__) for w in caught)
 
 

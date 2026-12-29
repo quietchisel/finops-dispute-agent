@@ -171,6 +171,7 @@ class DisputeAgentState(TypedDict, total=False):
     final_private_note: str
     content_attributes: dict[str, Any]
     guardrail_violations: list[str]
+    private_note_delivery: dict[str, Any] | None
     model_id: str
 
 

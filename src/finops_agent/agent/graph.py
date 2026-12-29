@@ -25,10 +25,16 @@ from finops_agent.agent import state as st
 from finops_agent.config import Settings
 from finops_agent.llm.cache import canonicalize_tool_schemas, format_frozen_date_header
 from finops_agent.llm.router import LLMMessage, LLMRouter
-from finops_agent.mcp.core_banking import AccountStatus, InvalidStateTransitionError
+from finops_agent.mcp.core_banking import (
+    PG_BIGINT_MAX,
+    PG_BIGINT_SAFE_MIN,
+    AccountStatus,
+    InvalidStateTransitionError,
+)
+from finops_agent.mcp.redaction import enforce_output_budget
 
 logger = logging.getLogger(__name__)
-ThreadLifecycleStatus = Literal["never_run", "completed", "interrupted", "crashed"]
+ThreadLifecycleStatus = Literal["never_run", "crashed", "interrupted", "in_progress", "completed"]
 RiskClassifierFn = Callable[
     [st.DisputeAgentState, "AdjudicationDecision"],
     Awaitable[tuple[st.RiskTier, int, tuple[str, ...]]],
@@ -72,10 +78,20 @@ class AdjudicationDecision(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> AdjudicationDecision:
-        if self.action_type == "issue_dispute_adjustment" and not self.amount_cents:
-            raise ValueError("issue_dispute_adjustment requires non-zero amount_cents.")
-        if self.action_type == "update_account_status" and self.target_status is None:
-            raise ValueError("update_account_status requires target_status.")
+        if self.amount_cents is not None and (
+            self.amount_cents < PG_BIGINT_SAFE_MIN or self.amount_cents > PG_BIGINT_MAX
+        ):
+            raise ValueError("amount_cents must be within PG_BIGINT safe range.")
+        if self.action_type == "issue_dispute_adjustment":
+            if not self.amount_cents:
+                raise ValueError("issue_dispute_adjustment requires non-zero amount_cents.")
+            self.merchant_name = pr.normalize_adjustment_merchant_name(self.merchant_name)
+        elif self.action_type == "update_account_status":
+            if self.target_status is None:
+                raise ValueError("update_account_status requires target_status.")
+            self.merchant_name = ""
+        else:
+            self.merchant_name = ""
         return self
 
 
@@ -152,8 +168,14 @@ def build_dispute_graph(
     """Compile the single-graph FinOps dispute state machine (ADR-0003 / ADR-0004)."""
 
     async def investigate(s: st.DisputeAgentState) -> dict[str, Any]:
-        turns, den = s.get("investigate_turns", 0), s.get("consecutive_policy_denials", 0)
-        if den >= st.MAX_CONSECUTIVE_POLICY_DENIALS or turns >= st.MAX_INVESTIGATE_TURNS:
+        turns = s.get("investigate_turns", 0)
+        den = s.get("consecutive_policy_denials", 0)
+        retries = s.get("structured_retries", 0)
+        if (
+            den >= st.MAX_CONSECUTIVE_POLICY_DENIALS
+            or retries >= st.MAX_STRUCTURED_RETRIES
+            or turns >= st.MAX_INVESTIGATE_TURNS
+        ):
             return {"investigate_done": True}
         rep = gr.repair_orphan_tool_calls(s.get("messages", []))
         dt = s.get("frozen_date_header") or format_frozen_date_header(datetime.now(UTC))
@@ -209,17 +231,9 @@ def build_dispute_graph(
             try:
                 res = cast(Mapping[str, Any], await getattr(read_executor, nm)(**args))
                 ldg = st.record_read_tool_facts(ldg, tool_name=nm, payload=res)
-                raw = (
-                    json.dumps(dict(res), ensure_ascii=False, sort_keys=True, default=str)
-                    if res
-                    else f"({nm} completed with no output)"
-                )
-                body = (
-                    raw
-                    if len(raw) <= cap
-                    else json.dumps(
-                        {"truncated": True, "tool_name": nm, "preview": raw[: cap - 128]}
-                    )
+                bounded = enforce_output_budget(res, tool_name=nm, max_chars=cap)
+                body = json.dumps(
+                    bounded, ensure_ascii=False, separators=(",", ":"), sort_keys=True, default=str
                 )
                 tms.append(ToolMessage(id=tmid, tool_call_id=tid, name=nm, content=body))
             except GraphBubbleUp:
@@ -306,6 +320,7 @@ def build_dispute_graph(
         is_a = tn == "issue_dispute_adjustment"
         cs = "" if is_a else cast(AccountStatus | Literal[""], ldg.get("account_status") or "")
         ts = "" if is_a else cast(AccountStatus | Literal[""], adj.get("target_status") or "")
+        merch = pr.normalize_adjustment_merchant_name(adj.get("merchant_name")) if is_a else ""
         draft = pr.ProposalDraft(
             int(s.get("account_id", 0)),
             int(s.get("conversation_id", 0)),
@@ -313,7 +328,7 @@ def build_dispute_graph(
             tn,
             lver,
             int(adj.get("amount_cents") or 0) if is_a else 0,
-            str(adj.get("merchant_name") or ""),
+            merch,
             cs,
             ts,
             bool(adj.get("is_policy_exception", False)),
@@ -322,7 +337,17 @@ def build_dispute_graph(
             bool(adj.get("split_tx_flag", False)),
             {"cited_chunk_ids": list(adj.get("cited_chunk_ids", []))},
         )
-        p = await proposal_persister.persist(draft)
+        try:
+            p = await proposal_persister.persist(draft)
+        except GraphBubbleUp:
+            raise
+        except (ValueError, InvalidStateTransitionError) as exc:
+            den = s.get("consecutive_policy_denials", 0) + 1
+            return {
+                "escalated_to_human": True,
+                "escalation_reason": f"proposal_persist_rejected:{type(exc).__name__}",
+                "consecutive_policy_denials": den,
+            }
         return {
             "proposal_id": str(p.proposal_id),
             "proposal_hash": p.proposal_hash,
@@ -330,6 +355,8 @@ def build_dispute_graph(
             "risk_level": p.risk_level,
             "required_approvals": p.required_approvals,
             "risk_reasons": list(p.risk_reasons),
+            "escalated_to_human": False,
+            "escalation_reason": None,
         }
 
     def hitl_approval_gate(s: st.DisputeAgentState) -> dict[str, Any]:
@@ -361,25 +388,38 @@ def build_dispute_graph(
         cid, lver = ldg.get("core_account_id"), ldg.get("ledger_version")
         if not cid or lver is None:
             den = s.get("consecutive_policy_denials", 0) + 1
+            err_code = "MISSING_VERIFIED_LEDGER"
             return {
-                "execution_result": {"ok": False, "error_code": "MISSING_VERIFIED_LEDGER"},
+                "execution_result": {"ok": False, "error_code": err_code, "failed": True},
                 "consecutive_policy_denials": den,
-                "draft_private_note": "已核验账本缺少核心账户信息\uff0c未执行写操作\uff0c已转人工复核。",
+                "draft_private_note": (
+                    f"已核验账本缺少核心账户信息\uff08错误码\uff1a{err_code}\uff09\uff0c"
+                    "未入账且未执行写操作\uff0c已转人工复核。"
+                ),
             }
-        pid = s.get("proposal_id")
-        ik = f"act:{s.get('thread_id', 'unknown')}:{pid or 'l1'}:{act}"
+        is_hitl = s.get("risk_level") in ("L2", "L3")
+        pid = s.get("proposal_id") if is_hitl else None
+        phash = s.get("proposal_hash") if is_hitl else None
+        raw_trace = s.get("trace_id")
+        turn_key = (
+            raw_trace.strip()
+            if isinstance(raw_trace, str) and raw_trace.strip()
+            else f"tr-{uuid.uuid4().hex}"
+        )
+        tid = s.get("thread_id", "unknown")
+        ik = f"act:{tid}:{pid or f'l1:{turn_key}'}:{act}"
         ps: dict[str, Any] = {
             "idempotency_key": ik,
             "core_account_id": cid,
             "expected_ledger_version": lver,
             "proposal_id": pid,
-            "proposal_hash": s.get("proposal_hash"),
+            "proposal_hash": phash,
         }
         try:
             if act == "issue_dispute_adjustment":
                 ps.update(
                     amount_cents=int(adj["amount_cents"]),
-                    merchant_name=str(adj.get("merchant_name") or "DISPUTE_ADJUSTMENT"),
+                    merchant_name=pr.normalize_adjustment_merchant_name(adj.get("merchant_name")),
                     is_policy_exception=bool(adj.get("is_policy_exception", False)),
                     single_compliance_warning=bool(adj.get("single_compliance_warning", False)),
                     consecutive_policy_denials=s.get("consecutive_policy_denials", 0),
@@ -395,20 +435,41 @@ def build_dispute_graph(
         except GraphBubbleUp:
             raise
         except Exception as exc:
+            err_code = type(exc).__name__
             return {
-                "execution_result": {"ok": False, "error_code": type(exc).__name__},
-                "draft_private_note": "写操作执行异常\uff0c未确认入账\uff0c请人工核对流水与账本版本。",
+                "trace_id": turn_key,
+                "execution_result": {"ok": False, "error_code": err_code, "failed": True},
+                "draft_private_note": (
+                    f"写操作执行异常\uff08错误码\uff1a{err_code}\uff09\uff0c未入账且未确认状态变更\uff0c"
+                    "请人工核对流水与账本版本。"
+                ),
             }
-        if res.get("status_code") == 403 or res.get("error_code") in {
+        is_policy_denial = res.get("status_code") == 403 or res.get("error_code") in {
             "HITL_APPROVAL_REQUIRED",
             "INVALID_STATE_TRANSITION",
-        }:
+        }
+        if is_policy_denial or res.get("ok") is False:
+            err_code = str(res.get("error_code") or f"HTTP_{res.get('status_code', 'ERROR')}")
+            failed_res = {**res, "ok": False, "error_code": err_code, "failed": True}
+            if is_policy_denial:
+                return {
+                    "trace_id": turn_key,
+                    "execution_result": failed_res,
+                    "consecutive_policy_denials": s.get("consecutive_policy_denials", 0) + 1,
+                    "draft_private_note": (
+                        f"写操作被服务端合规策略拒绝\uff08错误码\uff1a{err_code}\uff09\uff0c"
+                        "未入账且未发生资金或状态变更\uff0c已转人工复核。"
+                    ),
+                }
             return {
-                "execution_result": res,
-                "consecutive_policy_denials": s.get("consecutive_policy_denials", 0) + 1,
-                "draft_private_note": "写操作被服务端合规策略拒绝\uff0c未发生资金或状态变更\uff0c已转人工复核。",
+                "trace_id": turn_key,
+                "execution_result": failed_res,
+                "draft_private_note": (
+                    f"写操作执行失败\uff08错误码\uff1a{err_code}\uff09\uff0c"
+                    "未入账且未完成资金调账或账户状态变更\uff0c请人工核对账本状态后处理。"
+                ),
             }
-        return {"execution_result": res}
+        return {"trace_id": turn_key, "execution_result": res}
 
     def handle_rejection(s: st.DisputeAgentState) -> dict[str, Any]:
         st_v, pid = (
@@ -431,35 +492,88 @@ def build_dispute_graph(
     async def output_guardrails(s: st.DisputeAgentState) -> dict[str, Any]:
         ldg, adj = s.get("verified_ledger", st.empty_verified_ledger()), s.get("adjudication") or {}
         dec_st = (s.get("approval_decision") or {}).get("status")
-        bypass = bool(s.get("escalated_to_human", False)) or dec_st in {"rejected", "expired"}
+        exec_failed = (s.get("execution_result") or {}).get("ok") is False
+        system_bypass = (
+            bool(s.get("escalated_to_human", False))
+            or dec_st in {"rejected", "expired"}
+            or exec_failed
+        )
+        retrieved_chunks = list(ldg.get("chunk_ids", []))
+        action_type = str(adj.get("action_type", "none"))
+        if system_bypass:
+            eff_cited: list[str] = []
+            eff_requires_citation = False
+        else:
+            eff_cited = list(adj.get("cited_chunk_ids", []))
+            eff_requires_citation = action_type != "none" or bool(retrieved_chunks)
+
+        raw_trace = s.get("trace_id")
+        effective_trace_id = (
+            raw_trace.strip()
+            if isinstance(raw_trace, str) and raw_trace.strip()
+            else f"tr-{uuid.uuid4().hex}"
+        )
         res = gr.enforce_output_guardrails(
             draft_text=s.get("draft_private_note", ""),
-            cited_chunk_ids=[] if bypass else list(adj.get("cited_chunk_ids", [])),
-            retrieved_chunk_ids=list(ldg.get("chunk_ids", [])),
-            requires_citation=False if bypass else bool(adj.get("requires_citation", True)),
+            cited_chunk_ids=eff_cited,
+            retrieved_chunk_ids=retrieved_chunks,
+            requires_citation=eff_requires_citation,
             model_id=s.get("model_id", "deterministic-guardrail"),
             policy_version=ldg.get("policy_version") or "v1",
-            trace_id=s.get("trace_id") or str(uuid.uuid4()),
+            trace_id=effective_trace_id,
             caller_clearance=s.get("caller_clearance", 1),
         )
+        delivery: dict[str, Any]
         if post_private_note_on_finish:
+            nk = f"note:{s.get('thread_id', 'unknown')}:{effective_trace_id}"
             try:
-                nk = f"note:{s.get('thread_id', 'unknown')}:{s.get('trace_id', 't')}"
-                await write_executor.post_private_note(
-                    idempotency_key=nk, content=res.final_private_note
+                note_res = dict(
+                    await write_executor.post_private_note(
+                        idempotency_key=nk, content=res.final_private_note
+                    )
                 )
             except GraphBubbleUp:
                 raise
             except Exception as exc:
                 logger.warning("Failed to post final private note: %s", type(exc).__name__)
+                delivery = {
+                    "delivered": False,
+                    "idempotency_key": nk,
+                    "error_code": type(exc).__name__,
+                }
+            else:
+                if note_res.get("ok") is True:
+                    delivery = {
+                        "delivered": True,
+                        "idempotency_key": nk,
+                        "response": note_res,
+                    }
+                else:
+                    err_code = str(
+                        note_res.get("error_code") or f"HTTP_{note_res.get('status_code', 'ERROR')}"
+                    )
+                    logger.warning("Private note delivery returned non-ok response: %s", err_code)
+                    delivery = {
+                        "delivered": False,
+                        "idempotency_key": nk,
+                        "error_code": err_code,
+                        "response": note_res,
+                    }
+        else:
+            delivery = {"delivered": False, "skipped": True}
         return {
+            "trace_id": effective_trace_id,
             "final_private_note": res.final_private_note,
             "content_attributes": res.content_attributes,
             "guardrail_violations": list(res.violations),
+            "private_note_delivery": delivery,
         }
 
     def _r_inv(s: st.DisputeAgentState) -> str:
-        if s.get("consecutive_policy_denials", 0) >= st.MAX_CONSECUTIVE_POLICY_DENIALS:
+        if (
+            s.get("consecutive_policy_denials", 0) >= st.MAX_CONSECUTIVE_POLICY_DENIALS
+            or s.get("structured_retries", 0) >= st.MAX_STRUCTURED_RETRIES
+        ):
             return "escalate_fallback"
         done = (
             s.get("investigate_done", False)
@@ -525,10 +639,12 @@ async def inspect_thread_state(graph: Any, config: RunnableConfig) -> ThreadStat
     errs = tuple(str(t.error) for t in snap.tasks if t.error is not None)
     if snap.metadata is None:
         return ThreadStateInspection("never_run", snap, None, errs)
-    if bool(snap.interrupts):
-        return ThreadStateInspection("interrupted", snap, snap.interrupts[0], errs)
-    if errs or bool(snap.next):
+    if errs:
         return ThreadStateInspection("crashed", snap, None, errs)
+    if bool(snap.interrupts):
+        return ThreadStateInspection("interrupted", snap, snap.interrupts[0], ())
+    if bool(snap.next):
+        return ThreadStateInspection("in_progress", snap, None, ())
     return ThreadStateInspection("completed", snap, None, ())
 
 
@@ -540,7 +656,41 @@ async def run_dispute_turn(
     recursion_limit: int = st.DEFAULT_RECURSION_LIMIT,
 ) -> dict[str, Any]:
     cfg = cast(RunnableConfig, {**dict(config), "recursion_limit": recursion_limit})
-    return cast(dict[str, Any], await graph.ainvoke(initial_state, config=cfg, durability="sync"))
+    payload: dict[str, Any] | None
+    if initial_state is None:
+        payload = None
+    else:
+        reset_defaults: dict[str, Any] = {
+            "investigate_turns": 0,
+            "investigate_done": False,
+            "phase_reset_applied": False,
+            "adjudication": None,
+            "risk_level": None,
+            "required_approvals": 0,
+            "risk_reasons": [],
+            "proposal_id": None,
+            "proposal_hash": None,
+            "proposal_expires_at": None,
+            "approval_decision": None,
+            "execution_result": None,
+            "escalated_to_human": False,
+            "escalation_reason": None,
+            "draft_private_note": "",
+            "final_private_note": "",
+            "content_attributes": {},
+            "guardrail_violations": [],
+            "private_note_delivery": None,
+            "verified_ledger": st.empty_verified_ledger(),
+        }
+        payload = {**reset_defaults, **dict(initial_state)}
+        if payload.get("verified_ledger") is None:
+            payload["verified_ledger"] = st.empty_verified_ledger()
+        raw_trace = payload.get("trace_id")
+        if not isinstance(raw_trace, str) or not raw_trace.strip():
+            payload["trace_id"] = f"tr-{uuid.uuid4().hex}"
+        else:
+            payload["trace_id"] = raw_trace.strip()
+    return cast(dict[str, Any], await graph.ainvoke(payload, config=cfg, durability="sync"))
 
 
 async def resume_dispute_turn(

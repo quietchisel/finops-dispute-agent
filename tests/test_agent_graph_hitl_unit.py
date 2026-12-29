@@ -14,6 +14,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.errors import GraphInterrupt, GraphRecursionError
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Interrupt
 from pydantic import SecretStr
 
 from finops_agent.agent.graph import (
@@ -65,7 +66,7 @@ class _FakeReadExecutor:
     async def get_account_summary(self, **kwargs: Any) -> Mapping[str, Any]:
         self.calls.append(("get_account_summary", dict(kwargs)))
         if self._raise_interrupt:
-            raise GraphInterrupt(())
+            raise GraphInterrupt((Interrupt(value={"reason": "simulated_read_interrupt"}),))
         return {
             "found": True,
             "account": {
@@ -408,6 +409,11 @@ async def test_graph_bubble_up_not_swallowed_and_crashed_str_task_error_detectio
     cfg: RunnableConfig = {"configurable": {"thread_id": "conv:1:bubble"}}
     # GraphInterrupt raised inside investigate propagates to Pregel instead of being caught as Exception.
     await run_dispute_turn(graph, _initial_state("conv:1:bubble"), cfg)
+    bubble_insp = await inspect_thread_state(graph, cfg)
+    assert bubble_insp.status == "interrupted"
+    assert bubble_insp.pending_interrupt is not None
+    assert bubble_insp.pending_interrupt.value == {"reason": "simulated_read_interrupt"}
+    assert len(fake_llm.calls) == 1
     # Verify crashed state with str-typed task.error on a crashing StateGraph.
 
     def _boom(_state: _CrashState) -> dict[str, Any]:

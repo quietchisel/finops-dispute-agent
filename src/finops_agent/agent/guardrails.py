@@ -248,7 +248,11 @@ def enforce_output_guardrails(
     c_set = {c.strip() for c in cited_chunk_ids if c.strip()}
     r_set = {c.strip() for c in retrieved_chunk_ids if c.strip()}
     f_set = {c.strip() for c in forbidden_chunk_ids if c.strip()}
-    safe = sorted((c_set & r_set) - f_set)
+    safe = sorted(
+        c
+        for c in ((c_set & r_set) - f_set)
+        if not (caller_clearance < 3 and c.startswith("FINOPS-RISK-"))
+    )
     sfx = f"\uff08已核验政策依据\uff1a{', '.join(safe)}\uff09" if safe else ""
     fb = (
         "当前争议工单已触发确定性合规护栏拦截\uff0c已转为人工复核处理。"
