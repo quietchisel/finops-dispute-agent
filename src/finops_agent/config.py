@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from psycopg.conninfo import make_conninfo
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -178,6 +179,40 @@ class Settings(BaseSettings):
         default="/tmp/finops_jieba/finops_jieba.cache",  # noqa: S108 - private 0o700 cache subdir
         alias="JIEBA_CACHE_FILE",
     )
+    llm_primary_base_url: str = Field(
+        default="https://api.deepseek.com/v1",
+        validation_alias=AliasChoices("LLM_PRIMARY_BASE_URL", "PRIMARY_LLM_BASE_URL"),
+    )
+    llm_primary_model: str = Field(
+        default="DeepSeek-V4.1-Flash",
+        validation_alias=AliasChoices("LLM_PRIMARY_MODEL", "PRIMARY_LLM_MODEL"),
+    )
+    llm_primary_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("LLM_PRIMARY_API_KEY", "PRIMARY_LLM_API_KEY"),
+    )
+    llm_fallback_base_url: str = Field(
+        default="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        validation_alias=AliasChoices("LLM_FALLBACK_BASE_URL", "FALLBACK_LLM_BASE_URL"),
+    )
+    llm_fallback_model: str = Field(
+        default="Qwen4-Max",
+        validation_alias=AliasChoices("LLM_FALLBACK_MODEL", "FALLBACK_LLM_MODEL"),
+    )
+    llm_fallback_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("LLM_FALLBACK_API_KEY", "FALLBACK_LLM_API_KEY"),
+    )
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0, alias="LLM_TIMEOUT_SECONDS")
+    llm_max_retries: int = Field(default=2, ge=0, le=5, alias="LLM_MAX_RETRIES")
+    langfuse_enabled: bool = Field(default=False, alias="LANGFUSE_ENABLED")
+    langfuse_public_key: str = Field(default="", alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: SecretStr = Field(default=SecretStr(""), alias="LANGFUSE_SECRET_KEY")
+    langfuse_host: str = Field(
+        default="https://cloud.langfuse.com",
+        validation_alias=AliasChoices("LANGFUSE_HOST", "LANGFUSE_BASE_URL"),
+    )
+    langfuse_mask_otel_spans: bool = Field(default=True, alias="LANGFUSE_MASK_OTEL_SPANS")
 
     @field_validator("agent_service_user_id", "chatwoot_account_id", mode="before")
     @classmethod
@@ -203,6 +238,7 @@ class Settings(BaseSettings):
         "worker_lease_seconds",
         "worker_heartbeat_seconds",
         "embedding_dimensions",
+        "llm_max_retries",
         mode="before",
     )
     @classmethod
@@ -210,6 +246,20 @@ class Settings(BaseSettings):
         if isinstance(value, bool):
             raise ValueError("Boolean values are not allowed for integer configuration fields.")
         return value
+
+    @field_validator("llm_timeout_seconds", mode="before")
+    @classmethod
+    def _reject_bool_for_float(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not allowed for float configuration fields.")
+        return value
+
+    @field_validator("llm_timeout_seconds")
+    @classmethod
+    def _validate_finite_timeout(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError(f"llm_timeout_seconds must be finite, got {value!r}.")
+        return float(value)
 
     @model_validator(mode="after")
     def _validate_cross_field_invariants(self) -> Settings:
@@ -224,6 +274,8 @@ class Settings(BaseSettings):
                 "hitl_l2_max_amount_cents must be >= hitl_l1_max_amount_cents "
                 f"(got l1={self.hitl_l1_max_amount_cents}, l2={self.hitl_l2_max_amount_cents})."
             )
+        if self.app_env.strip().lower() == "production" and not self.langfuse_mask_otel_spans:
+            raise ValueError("langfuse_mask_otel_spans must be True when app_env is 'production'.")
         return self
 
     def build_db_conninfo(self) -> str:
