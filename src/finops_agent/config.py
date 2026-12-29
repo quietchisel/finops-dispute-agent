@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Any, Final, Literal, cast
 
 from psycopg.conninfo import make_conninfo
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+from pydantic_settings.sources import DotEnvSettingsSource, EnvSettingsSource, InitSettingsSource
+
+PRODUCTION_ENV_NAMES: Final[frozenset[str]] = frozenset({"production", "prod"})
+
+
+def is_production_env(app_env: str) -> bool:
+    """Return ``True`` when ``app_env`` represents a production deployment."""
+    return app_env.strip().lower() in PRODUCTION_ENV_NAMES
+
+
+def _is_blank_setting_value(value: Any) -> bool:
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, SecretStr):
+        return not value.get_secret_value().strip()
+    return False
 
 
 class Settings(BaseSettings):
@@ -261,6 +277,53 @@ class Settings(BaseSettings):
             raise ValueError(f"llm_timeout_seconds must be finite, got {value!r}.")
         return float(value)
 
+    @classmethod
+    def _alias_choice_keys(cls) -> frozenset[str]:
+        keys: set[str] = set()
+        for field_info in cls.model_fields.values():
+            if isinstance(field_info.validation_alias, AliasChoices):
+                for choice in field_info.validation_alias.choices:
+                    if isinstance(choice, str):
+                        keys.add(choice.lower())
+        return frozenset(keys)
+
+    def __init__(self, **values: Any) -> None:
+        alias_keys = self._alias_choice_keys()
+        filtered = {
+            key: val
+            for key, val in values.items()
+            if not (key.lower() in alias_keys and _is_blank_setting_value(val))
+        }
+        super().__init__(**filtered)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        alias_keys = cls._alias_choice_keys()
+        if isinstance(init_settings, InitSettingsSource):
+            raw_init_obj: object = getattr(init_settings, "init_kwargs", None)
+            if isinstance(raw_init_obj, dict):
+                filtered_init = {
+                    key: val
+                    for key, val in cast(dict[str, Any], raw_init_obj).items()
+                    if not (key.lower() in alias_keys and _is_blank_setting_value(val))
+                }
+                init_settings.init_kwargs = filtered_init
+        for source in (env_settings, dotenv_settings):
+            if isinstance(source, (EnvSettingsSource, DotEnvSettingsSource)):
+                source.env_vars = {
+                    key: val
+                    for key, val in source.env_vars.items()
+                    if not (key.lower() in alias_keys and _is_blank_setting_value(val))
+                }
+        return (init_settings, env_settings, dotenv_settings, file_secret_settings)
+
     @model_validator(mode="after")
     def _validate_cross_field_invariants(self) -> Settings:
         if self.pii_vault_ttl_hours < self.approval_timeout_hours + 24:
@@ -274,8 +337,10 @@ class Settings(BaseSettings):
                 "hitl_l2_max_amount_cents must be >= hitl_l1_max_amount_cents "
                 f"(got l1={self.hitl_l1_max_amount_cents}, l2={self.hitl_l2_max_amount_cents})."
             )
-        if self.app_env.strip().lower() == "production" and not self.langfuse_mask_otel_spans:
-            raise ValueError("langfuse_mask_otel_spans must be True when app_env is 'production'.")
+        if is_production_env(self.app_env) and not self.langfuse_mask_otel_spans:
+            raise ValueError(
+                "langfuse_mask_otel_spans must be True when app_env is 'production' or 'prod'."
+            )
         return self
 
     def build_db_conninfo(self) -> str:

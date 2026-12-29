@@ -2,20 +2,43 @@
 
 from __future__ import annotations
 
+import importlib
 import json
-from collections.abc import Mapping
-from typing import Any, Final
+from collections.abc import Mapping, Sequence
+from typing import Any, Final, cast
 
 from langfuse import Langfuse
 from langfuse.langchain import CallbackHandler
 from langfuse.types import TraceContext
 
-from finops_agent.config import Settings
+from finops_agent.config import Settings, is_production_env
 from finops_agent.observability.masking import build_langfuse_mask_fn, build_mask_otel_spans_fn
 from finops_agent.privacy.redactor import PIIRedactor
 
 MAX_LANGFUSE_METADATA_VALUE_CHARS: Final[int] = 200
-_RESERVED_KEYS: Final[frozenset[str]] = frozenset({"langfuse_session_id", "langfuse_user_id"})
+_RESERVED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "langfuse_session_id",
+        "langfuse_user_id",
+        "langfuse_tags",
+        "langfuse_trace_name",
+        "langfuse_prompt",
+    }
+)
+
+
+def _assert_no_unmasked_global_singleton() -> None:
+    rm_module = importlib.import_module("langfuse._client.resource_manager")
+    rm_cls: object = getattr(rm_module, "LangfuseResourceManager", None)
+    instances_obj: object = getattr(rm_cls, "_instances", None)
+    if not isinstance(instances_obj, Mapping):
+        return
+    for existing_pk, existing_res in cast(Mapping[Any, Any], instances_obj).items():
+        if getattr(existing_res, "mask_otel_spans", None) is None:
+            raise RuntimeError(
+                "An active Langfuse singleton already exists without mask_otel_spans "
+                f"(public_key={existing_pk!r}); refusing to share the global TracerProvider."
+            )
 
 
 def init_langfuse_client(
@@ -23,10 +46,13 @@ def init_langfuse_client(
     redactor: PIIRedactor | None = None,
     *,
     tracing_enabled: bool = True,
+    span_exporter: Any | None = None,
 ) -> Langfuse | None:
     """Initialize a Langfuse v5 client with verified dual-layer PII masking hooks."""
-    if settings.app_env.strip().lower() == "production" and not settings.langfuse_mask_otel_spans:
-        raise ValueError("langfuse_mask_otel_spans must be True when app_env is 'production'.")
+    if is_production_env(settings.app_env) and not settings.langfuse_mask_otel_spans:
+        raise ValueError(
+            "langfuse_mask_otel_spans must be True when app_env is 'production' or 'prod'."
+        )
     if not settings.langfuse_enabled:
         return None
 
@@ -37,17 +63,21 @@ def init_langfuse_client(
             "langfuse_public_key and langfuse_secret_key are required when langfuse_enabled=True."
         )
 
+    if settings.langfuse_mask_otel_spans:
+        _assert_no_unmasked_global_singleton()
+
     resolved = redactor if redactor is not None else PIIRedactor()
     sdk_mask = build_langfuse_mask_fn(resolved)
     otel_mask = build_mask_otel_spans_fn(resolved) if settings.langfuse_mask_otel_spans else None
     client = Langfuse(
         public_key=public_key,
         secret_key=secret_key,
-        host=settings.langfuse_host.strip(),
+        base_url=settings.langfuse_host.strip(),
         environment=settings.app_env.strip().lower(),
         mask=sdk_mask,
         mask_otel_spans=otel_mask,
         tracing_enabled=tracing_enabled,
+        span_exporter=span_exporter,
     )
 
     resources: object = getattr(client, "_resources", None)
@@ -62,17 +92,37 @@ def init_langfuse_client(
             raise RuntimeError(
                 "Langfuse singleton already existed without the expected SDK mask hook."
             )
+        _assert_no_unmasked_global_singleton()
     return client
 
 
-def create_session_callback_handler(client: Langfuse, *, seed: str) -> CallbackHandler:
-    """Create a fresh per-session ``CallbackHandler`` with a deterministic 32-hex trace ID."""
+def create_session_callback_handler(
+    client: Langfuse,
+    *,
+    seed: str,
+    require_masking: bool = True,
+) -> CallbackHandler:
+    """Create a fresh per-session ``CallbackHandler`` with fail-closed resource/masking checks."""
     normalized_seed = seed.strip()
     if not normalized_seed:
         raise ValueError("seed must not be empty when creating a session CallbackHandler.")
+
+    resources: object = getattr(client, "_resources", None)
+    if resources is None:
+        raise RuntimeError("Langfuse client is missing an active resource manager (_resources).")
+
+    raw_pk: object = getattr(resources, "public_key", None)
+    if not isinstance(raw_pk, str) or not raw_pk.strip():
+        raise RuntimeError("Langfuse client resource manager is missing a non-empty public_key.")
+    public_key = raw_pk.strip()
+
+    if require_masking:
+        if not callable(getattr(resources, "mask_otel_spans", None)):
+            raise RuntimeError("Langfuse client is missing a callable mask_otel_spans hook.")
+        if not callable(getattr(resources, "mask", None)):
+            raise RuntimeError("Langfuse client is missing a callable SDK mask hook.")
+
     trace_id = Langfuse.create_trace_id(seed=normalized_seed)
-    raw_pk: object = getattr(getattr(client, "_resources", None), "public_key", None)
-    public_key = raw_pk if isinstance(raw_pk, str) and raw_pk else None
     trace_context: TraceContext = {"trace_id": trace_id}
     return CallbackHandler(public_key=public_key, trace_context=trace_context)
 
@@ -103,10 +153,12 @@ def build_langfuse_trace_metadata(
     *,
     session_id: str,
     user_id: str | None = None,
+    tags: Sequence[str] | None = None,
+    trace_name: str | None = None,
     extra: Mapping[str, Any] | None = None,
     max_value_chars: int = MAX_LANGFUSE_METADATA_VALUE_CHARS,
     truncate: bool = False,
-) -> dict[str, str]:
+) -> dict[str, str | list[str]]:
     """Build Langfuse v5 trace metadata enforcing <= 200 JSON-serialized chars per value."""
     if isinstance(max_value_chars, bool) or max_value_chars < 2:
         raise ValueError("max_value_chars must be an integer >= 2.")
@@ -114,7 +166,7 @@ def build_langfuse_trace_metadata(
     if not normalized_session:
         raise ValueError("session_id must not be empty.")
 
-    metadata: dict[str, str] = {
+    metadata: dict[str, str | list[str]] = {
         "langfuse_session_id": _bound_metadata_value(
             "langfuse_session_id", normalized_session, max_chars=max_value_chars, truncate=truncate
         )
@@ -126,6 +178,33 @@ def build_langfuse_trace_metadata(
         metadata["langfuse_user_id"] = _bound_metadata_value(
             "langfuse_user_id", normalized_user, max_chars=max_value_chars, truncate=truncate
         )
+    if trace_name is not None:
+        normalized_trace_name = trace_name.strip()
+        if not normalized_trace_name:
+            raise ValueError("trace_name must not be blank when provided.")
+        metadata["langfuse_trace_name"] = _bound_metadata_value(
+            "langfuse_trace_name",
+            normalized_trace_name,
+            max_chars=max_value_chars,
+            truncate=truncate,
+        )
+    if tags is not None:
+        if isinstance(tags, (str, bytes, bytearray)):
+            raise ValueError("tags must be a sequence of non-empty strings, not a single string.")
+        cleaned_tags: list[str] = []
+        for raw_tag in tags:
+            normalized_tag = raw_tag.strip()
+            if not normalized_tag:
+                raise ValueError("Each Langfuse tag must be a non-empty string.")
+            cleaned_tags.append(
+                _bound_metadata_value(
+                    "langfuse_tags",
+                    normalized_tag,
+                    max_chars=max_value_chars,
+                    truncate=truncate,
+                )
+            )
+        metadata["langfuse_tags"] = cleaned_tags
     if extra is not None:
         for raw_key, raw_value in extra.items():
             key = raw_key.strip()

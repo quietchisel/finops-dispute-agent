@@ -6,10 +6,18 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 import httpx
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+import openai
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolCall,
+    ToolMessage,
+)
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
@@ -23,9 +31,31 @@ from finops_agent.llm.cache import (
 
 MessageRole = Literal["system", "user", "assistant", "tool"]
 
+_DEFAULT_TOTAL_TIMEOUT_CAP_SECONDS: Final[float] = 75.0
+_PLACEHOLDER_PREFIXES: Final[tuple[str, ...]] = (
+    "replace_with_",
+    "your_",
+    "changeme",
+    "todo",
+    "<",
+)
+_PLACEHOLDER_EXACT: Final[frozenset[str]] = frozenset(
+    {"placeholder", "dummy", "changeme", "none", "null"}
+)
+
 
 def _empty_dict() -> dict[str, Any]:
     return {}
+
+
+def _is_usable_api_key(secret: SecretStr) -> bool:
+    raw = secret.get_secret_value().strip()
+    if not raw:
+        return False
+    lowered = raw.lower()
+    if lowered in _PLACEHOLDER_EXACT:
+        return False
+    return not lowered.startswith(_PLACEHOLDER_PREFIXES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +66,7 @@ class LLMMessage:
     content: str
     name: str | None = None
     tool_call_id: str | None = None
+    tool_calls: tuple[Mapping[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,12 +136,27 @@ class LLMInvocationExhaustedError(LLMRouterError):
         self.primary_error, self.fallback_error = primary_error, fallback_error
 
 
-def is_retryable_llm_error(exc: BaseException) -> bool:
-    """Classify an LLM invocation exception as retryable vs non-retryable."""
-    if isinstance(exc, LLMNonRetryableError):
-        return False
+def _is_timeout_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, httpx.TimeoutException, openai.APITimeoutError)):
+            return True
+        current = current.__cause__
+    return False
+
+
+def _is_direct_retryable_error(exc: BaseException) -> bool:
     if isinstance(
-        exc, (LLMRetryableError, TimeoutError, httpx.TimeoutException, httpx.TransportError)
+        exc,
+        (
+            LLMRetryableError,
+            TimeoutError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+            openai.APIConnectionError,
+        ),
     ):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
@@ -123,8 +169,37 @@ def is_retryable_llm_error(exc: BaseException) -> bool:
     )
 
 
+def is_retryable_llm_error(exc: BaseException) -> bool:
+    """Classify an LLM invocation exception as retryable vs non-retryable."""
+    if isinstance(exc, LLMNonRetryableError):
+        return False
+    if _is_direct_retryable_error(exc):
+        return True
+    status_code: object = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return False
+    seen: set[int] = {id(exc)}
+    cause = exc.__cause__
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, LLMNonRetryableError):
+            return False
+        if isinstance(
+            cause,
+            (
+                TimeoutError,
+                httpx.TimeoutException,
+                httpx.TransportError,
+                openai.APIConnectionError,
+            ),
+        ):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 class LLMRouter:
-    """Primary-to-fallback LLM router with bounded timeout, retries, and prefix-cache guards."""
+    """Primary-to-fallback LLM router with bounded total timeout, retries, and cache guards."""
 
     def __init__(
         self,
@@ -132,6 +207,7 @@ class LLMRouter:
         primary: ChatModelClient,
         fallback: ChatModelClient | None = None,
         timeout_seconds: float = 30.0,
+        total_timeout_seconds: float | None = None,
         max_retries: int = 2,
         retry_base_delay_seconds: float = 0.05,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -142,6 +218,17 @@ class LLMRouter:
             or timeout_seconds <= 0.0
         ):
             raise ValueError("timeout_seconds must be a positive finite number.")
+        resolved_total = (
+            min(float(timeout_seconds) * 3.0, _DEFAULT_TOTAL_TIMEOUT_CAP_SECONDS)
+            if total_timeout_seconds is None
+            else total_timeout_seconds
+        )
+        if (
+            isinstance(resolved_total, bool)
+            or not math.isfinite(resolved_total)
+            or resolved_total <= 0.0
+        ):
+            raise ValueError("total_timeout_seconds must be a positive finite number.")
         if isinstance(max_retries, bool) or not (0 <= max_retries <= 5):
             raise ValueError("max_retries must be an integer between 0 and 5.")
         if (
@@ -152,9 +239,18 @@ class LLMRouter:
             raise ValueError("retry_base_delay_seconds must be a non-negative finite number.")
         self._primary, self._fallback = primary, fallback
         self._timeout_seconds = float(timeout_seconds)
+        self._total_timeout_seconds = float(resolved_total)
         self._max_retries = max_retries
         self._retry_base_delay_seconds = float(retry_base_delay_seconds)
         self._sleep_fn = sleep_fn
+
+    @property
+    def total_timeout_seconds(self) -> float:
+        return self._total_timeout_seconds
+
+    @property
+    def has_fallback(self) -> bool:
+        return self._fallback is not None
 
     def cache_boundary_for(self, *, use_fallback: bool = False) -> tuple[str, str]:
         target = self._fallback if use_fallback and self._fallback is not None else self._primary
@@ -181,36 +277,66 @@ class LLMRouter:
             if metadata is not None
             else None
         )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._total_timeout_seconds
+        attempts_counter = [0]
         try:
-            resp, attempts = await self._invoke_target(
-                self._primary, messages=messages, tools=clean_tools, metadata=clean_meta
+            resp = await self._invoke_target(
+                self._primary,
+                messages=messages,
+                tools=clean_tools,
+                metadata=clean_meta,
+                deadline=deadline,
+                attempts_counter=attempts_counter,
             )
-            return replace(resp, used_fallback=False, attempts=attempts)
+            return replace(resp, used_fallback=False, attempts=attempts_counter[0])
         except LLMRetryableError as primary_exc:
             if self._fallback is None:
+                reason = (
+                    "total_timeout_exhausted"
+                    if (deadline - loop.time()) <= 0.0
+                    else "primary_exhausted_no_fallback"
+                )
                 raise LLMInvocationExhaustedError(
                     f"Primary LLM {self._primary.provider}/{self._primary.model} exhausted retries.",
                     provider=self._primary.provider,
                     model=self._primary.model,
-                    reason="primary_exhausted_no_fallback",
+                    reason=reason,
+                    primary_error=primary_exc,
+                ) from primary_exc
+            if (deadline - loop.time()) <= 0.0:
+                raise LLMInvocationExhaustedError(
+                    f"Total timeout budget ({self._total_timeout_seconds:.2f}s) exhausted "
+                    f"after primary {self._primary.provider}/{self._primary.model}.",
+                    provider=self._primary.provider,
+                    model=self._primary.model,
+                    reason="total_timeout_exhausted",
                     primary_error=primary_exc,
                 ) from primary_exc
             try:
-                fb_resp, fb_attempts = await self._invoke_target(
-                    self._fallback, messages=messages, tools=clean_tools, metadata=clean_meta
+                fb_resp = await self._invoke_target(
+                    self._fallback,
+                    messages=messages,
+                    tools=clean_tools,
+                    metadata=clean_meta,
+                    deadline=deadline,
+                    attempts_counter=attempts_counter,
                 )
             except LLMRetryableError as fb_exc:
+                reason = (
+                    "total_timeout_exhausted"
+                    if (deadline - loop.time()) <= 0.0
+                    else "primary_and_fallback_exhausted"
+                )
                 raise LLMInvocationExhaustedError(
                     f"Primary and fallback ({self._fallback.provider}/{self._fallback.model}) failed.",
                     provider=self._fallback.provider,
                     model=self._fallback.model,
-                    reason="primary_and_fallback_exhausted",
+                    reason=reason,
                     primary_error=primary_exc,
                     fallback_error=fb_exc,
                 ) from fb_exc
-            return replace(
-                fb_resp, used_fallback=True, attempts=1 + self._max_retries + fb_attempts
-            )
+            return replace(fb_resp, used_fallback=True, attempts=attempts_counter[0])
 
     async def _invoke_target(
         self,
@@ -219,15 +345,21 @@ class LLMRouter:
         messages: Sequence[LLMMessage],
         tools: Sequence[Mapping[str, Any]] | None,
         metadata: Mapping[str, Any] | None,
-    ) -> tuple[LLMResponse, int]:
+        deadline: float,
+        attempts_counter: list[int],
+    ) -> LLMResponse:
+        loop = asyncio.get_running_loop()
         max_attempts = 1 + self._max_retries
         last_retryable: LLMRetryableError | None = None
         for attempt in range(max_attempts):
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                break
+            attempt_timeout = min(self._timeout_seconds, remaining)
+            attempts_counter[0] += 1
             try:
-                async with asyncio.timeout(self._timeout_seconds):
-                    return await client.ainvoke(
-                        messages, tools=tools, metadata=metadata
-                    ), attempt + 1
+                async with asyncio.timeout(attempt_timeout):
+                    return await client.ainvoke(messages, tools=tools, metadata=metadata)
             except Exception as exc:
                 if not is_retryable_llm_error(exc):
                     if isinstance(exc, LLMNonRetryableError):
@@ -245,17 +377,28 @@ class LLMRouter:
                         f"Retryable error from {client.provider}/{client.model}: {type(exc).__name__}",
                         provider=client.provider,
                         model=client.model,
-                        reason="timeout" if isinstance(exc, TimeoutError) else "transient_error",
+                        reason="timeout" if _is_timeout_error(exc) else "transient_error",
                     )
                 )
-                if attempt + 1 < max_attempts and self._retry_base_delay_seconds > 0.0:
-                    await self._sleep_fn(self._retry_base_delay_seconds * (attempt + 1))
+                if attempt + 1 < max_attempts:
+                    remaining_after = deadline - loop.time()
+                    if remaining_after <= 0.0:
+                        break
+                    if self._retry_base_delay_seconds > 0.0:
+                        backoff = min(
+                            self._retry_base_delay_seconds * (attempt + 1),
+                            self._timeout_seconds,
+                            remaining_after,
+                        )
+                        await self._sleep_fn(backoff)
+                        if (deadline - loop.time()) <= 0.0:
+                            break
         if last_retryable is None:
             raise LLMRetryableError(
-                f"LLM target {client.provider}/{client.model} failed without response.",
+                f"LLM target {client.provider}/{client.model} exceeded total timeout budget.",
                 provider=client.provider,
                 model=client.model,
-                reason="transient_error",
+                reason="timeout",
             )
         raise last_retryable
 
@@ -320,12 +463,18 @@ class DeterministicFakeChatModel:
 
 def _to_lc_message(msg: LLMMessage) -> BaseMessage:
     if msg.role == "system":
-        return SystemMessage(content=msg.content)
+        return SystemMessage(content=msg.content, name=msg.name)
     if msg.role == "user":
-        return HumanMessage(content=msg.content)
+        return HumanMessage(content=msg.content, name=msg.name)
     if msg.role == "assistant":
-        return AIMessage(content=msg.content)
-    return ToolMessage(content=msg.content, tool_call_id=msg.tool_call_id or "tool_call")
+        if msg.tool_calls is not None:
+            lc_tool_calls = cast(list[ToolCall], [dict(tc) for tc in msg.tool_calls])
+            return AIMessage(content=msg.content, name=msg.name, tool_calls=lc_tool_calls)
+        return AIMessage(content=msg.content, name=msg.name)
+    tool_call_id = msg.tool_call_id.strip() if isinstance(msg.tool_call_id, str) else ""
+    if not tool_call_id:
+        raise ValueError("ToolMessage requires a non-empty tool_call_id.")
+    return ToolMessage(content=msg.content, tool_call_id=tool_call_id, name=msg.name)
 
 
 class LangChainOpenAIChatModel:
@@ -341,10 +490,11 @@ class LangChainOpenAIChatModel:
         tools: Sequence[Mapping[str, Any]] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> LLMResponse:
+        lc_messages = [_to_lc_message(m) for m in messages]
         lc_client: Any = self._chat_model
         runnable: Any = lc_client.bind_tools([dict(t) for t in tools]) if tools else lc_client
         raw: Any = await runnable.ainvoke(
-            [_to_lc_message(m) for m in messages],
+            lc_messages,
             config={"metadata": dict(metadata)} if metadata else None,
         )
         raw_content: object = getattr(raw, "content", "")
@@ -400,6 +550,25 @@ def build_openai_compatible_chat_model(
 
 def build_llm_router_from_settings(settings: Settings) -> LLMRouter:
     """Construct an ``LLMRouter`` from ``Settings`` without performing any network I/O."""
+    if not _is_usable_api_key(settings.llm_primary_api_key):
+        raise ValueError(
+            "llm_primary_api_key must be configured with a non-empty, non-placeholder API key."
+        )
+    fallback_client: ChatModelClient | None = (
+        build_openai_compatible_chat_model(
+            provider="dashscope",
+            base_url=settings.llm_fallback_base_url,
+            model=settings.llm_fallback_model,
+            api_key=settings.llm_fallback_api_key,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+        if _is_usable_api_key(settings.llm_fallback_api_key)
+        else None
+    )
+    lease_cap = max(1.0, float(settings.worker_lease_seconds) - 15.0)
+    total_timeout = min(
+        settings.llm_timeout_seconds * 2.5, lease_cap, _DEFAULT_TOTAL_TIMEOUT_CAP_SECONDS
+    )
     return LLMRouter(
         primary=build_openai_compatible_chat_model(
             provider="deepseek",
@@ -408,13 +577,8 @@ def build_llm_router_from_settings(settings: Settings) -> LLMRouter:
             api_key=settings.llm_primary_api_key,
             timeout_seconds=settings.llm_timeout_seconds,
         ),
-        fallback=build_openai_compatible_chat_model(
-            provider="dashscope",
-            base_url=settings.llm_fallback_base_url,
-            model=settings.llm_fallback_model,
-            api_key=settings.llm_fallback_api_key,
-            timeout_seconds=settings.llm_timeout_seconds,
-        ),
+        fallback=fallback_client,
         timeout_seconds=settings.llm_timeout_seconds,
+        total_timeout_seconds=total_timeout,
         max_retries=settings.llm_max_retries,
     )
