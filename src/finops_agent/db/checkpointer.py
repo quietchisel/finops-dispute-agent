@@ -40,12 +40,14 @@ _FORBIDDEN_SETUP_ERROR = (
 )
 
 _SET_LANGGRAPH_SEARCH_PATH_SQL = "SET LOCAL search_path TO langgraph"
+_PG_BIGINT_MAX = (1 << 63) - 1
 
 _VERIFY_FENCING_SQL = """
 SELECT 1
 FROM audit.agent_jobs
 WHERE job_id = %s
   AND fencing_epoch = %s
+  AND ('conv:' || account_id::text || ':' || conversation_id::text) = %s
   AND status = 'running'
   AND lease_until >= NOW()
 FOR SHARE
@@ -58,6 +60,7 @@ class FencingContext:
 
     job_id: uuid.UUID
     fencing_epoch: int
+    thread_id: str = ""
 
     def to_configurable(self) -> dict[str, Any]:
         """Build configurable entries carrying this fencing context."""
@@ -67,23 +70,37 @@ class FencingContext:
         }
 
 
-def extract_fencing_context(config: RunnableConfig) -> FencingContext:
-    """Strictly extract and validate fencing credentials from ``config["configurable"]``.
+def extract_fencing_context(config: RunnableConfig | Mapping[str, Any] | None) -> FencingContext:
+    """Strictly extract and validate fencing credentials and ``thread_id`` from ``config``.
 
-    Fails closed by raising :class:`FencingError` whenever either key is missing
-    or malformed.
+    Fails closed by raising :class:`FencingError` whenever ``config``,
+    ``configurable``, ``thread_id``, or either fencing key is missing or malformed.
     """
+    if not isinstance(config, Mapping):
+        raise FencingError("Missing config mapping with worker fencing credentials.")
+
     raw_configurable = config.get("configurable")
     if not isinstance(raw_configurable, Mapping):
         raise FencingError("Missing configurable mapping with worker fencing credentials.")
 
     configurable = cast(Mapping[str, Any], raw_configurable)
+    thread_id = _parse_thread_id(configurable.get("thread_id"))
     raw_job_id = configurable.get(FENCING_JOB_ID_KEY)
     raw_epoch = configurable.get(FENCING_EPOCH_KEY)
 
     job_id = _parse_job_id(raw_job_id)
     fencing_epoch = _parse_fencing_epoch(raw_epoch)
-    return FencingContext(job_id=job_id, fencing_epoch=fencing_epoch)
+    return FencingContext(
+        job_id=job_id,
+        fencing_epoch=fencing_epoch,
+        thread_id=thread_id,
+    )
+
+
+def _parse_thread_id(raw_thread_id: Any) -> str:
+    if isinstance(raw_thread_id, str) and raw_thread_id.strip():
+        return raw_thread_id
+    raise FencingError("Missing or invalid thread_id in configurable.")
 
 
 def _parse_job_id(raw_job_id: Any) -> uuid.UUID:
@@ -101,9 +118,14 @@ def _parse_job_id(raw_job_id: Any) -> uuid.UUID:
 
 def _parse_fencing_epoch(raw_epoch: Any) -> int:
     # Reject booleans explicitly because `isinstance(True, int)` is True in Python.
-    if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
+    if (
+        isinstance(raw_epoch, bool)
+        or not isinstance(raw_epoch, int)
+        or raw_epoch < 0
+        or raw_epoch > _PG_BIGINT_MAX
+    ):
         raise FencingError(
-            f"Missing or invalid {FENCING_EPOCH_KEY}: expected non-negative integer."
+            f"Missing or invalid {FENCING_EPOCH_KEY}: expected 64-bit non-negative integer."
         )
     return raw_epoch
 
@@ -147,12 +169,13 @@ class FencedAsyncPostgresSaver(BasePostgresSaver):
             await cur.execute(_SET_LANGGRAPH_SEARCH_PATH_SQL)
             await cur.execute(
                 _VERIFY_FENCING_SQL,
-                (fencing.job_id, fencing.fencing_epoch),
+                (fencing.job_id, fencing.fencing_epoch, fencing.thread_id),
             )
             if await cur.fetchone() is None:
                 raise FencingError(
                     "Checkpoint write fenced out: active lease not held for "
-                    f"job_id={fencing.job_id} fencing_epoch={fencing.fencing_epoch}."
+                    f"job_id={fencing.job_id} fencing_epoch={fencing.fencing_epoch} "
+                    f"thread_id={fencing.thread_id}."
                 )
 
     async def _set_langgraph_search_path(self, conn: AsyncConnection[Any]) -> None:
@@ -171,7 +194,15 @@ class FencedAsyncPostgresSaver(BasePostgresSaver):
         async with self._pool.connection() as conn, conn.transaction():
             await self._prepare_fenced_transaction(conn, fencing)
             tx_saver = self._bind_tx_saver(conn)
-            return await tx_saver.aput(config, checkpoint, metadata, new_versions)
+            next_config = await tx_saver.aput(config, checkpoint, metadata, new_versions)
+        raw_next_configurable = next_config.get("configurable")
+        merged_configurable: dict[str, Any] = (
+            dict(raw_next_configurable) if raw_next_configurable is not None else {}
+        )
+        merged_configurable.update(fencing.to_configurable())
+        merged_config = cast(RunnableConfig, dict(next_config))
+        merged_config["configurable"] = merged_configurable
+        return merged_config
 
     async def aput_writes(
         self,

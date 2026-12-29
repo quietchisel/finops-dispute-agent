@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import uuid
 from collections.abc import Mapping
@@ -13,6 +14,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 import psycopg
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
@@ -23,6 +25,8 @@ logger = logging.getLogger(__name__)
 _MAX_CLAIM_RETRIES = 8
 _MAX_DEAD_LETTER_SWEEPS = 32
 _MAX_ERROR_CHARS = 500
+_MAX_LEASE_SECONDS = 86400.0
+_MAX_RETRY_DELAY_SECONDS = 86400.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _ACTIVE_CONVERSATION_INDEX = "uq_agent_jobs_active_conversation"
 _POISON_PILL_ERROR = "lease_expired_max_attempts_exceeded"
@@ -47,7 +51,6 @@ WITH candidate AS MATERIALIZED (
         j.status = 'running'
         OR (
             j.status = 'queued'
-            AND j.available_at <= NOW()
             AND (
                 j.job_kind <> 'chatwoot_message'
                 OR NOT EXISTS (
@@ -248,6 +251,48 @@ def sanitize_error_message(error_message: str, redactor: PIIRedactor) -> str:
     return redacted
 
 
+def _validate_seconds(
+    value: float,
+    *,
+    name: str,
+    allow_zero: bool,
+    max_seconds: float,
+) -> float:
+    """Validate a finite numeric duration in seconds, rejecting booleans and out-of-range values."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not bool.")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number.") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} must be finite.")
+    if allow_zero:
+        if numeric < 0.0:
+            raise ValueError(f"{name} must be non-negative.")
+    elif numeric <= 0.0:
+        raise ValueError(f"{name} must be positive.")
+    if numeric > max_seconds:
+        raise ValueError(f"{name} must be <= {max_seconds:g} seconds.")
+    return numeric
+
+
+def _redact_payload_value(value: Any, redactor: PIIRedactor) -> Any:
+    """Recursively redact string values inside nested mappings/lists without altering primitives."""
+    if isinstance(value, str):
+        return redactor.redact(value).redacted_text
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[Any, Any], value)
+        return {str(k): _redact_payload_value(v, redactor) for k, v in mapping.items()}
+    if isinstance(value, list):
+        items = cast(list[Any], value)
+        return [_redact_payload_value(item, redactor) for item in items]
+    if isinstance(value, tuple):
+        items = cast(tuple[Any, ...], value)
+        return [_redact_payload_value(item, redactor) for item in items]
+    return value
+
+
 class PGJobQueue:
     """Async PostgreSQL 16 job queue with strict per-conversation serialization."""
 
@@ -259,12 +304,16 @@ class PGJobQueue:
         default_max_attempts: int = 3,
         redactor: PIIRedactor | None = None,
     ) -> None:
-        if default_lease_seconds <= 0:
-            raise ValueError("default_lease_seconds must be positive.")
-        if default_max_attempts < 1:
+        validated_lease = _validate_seconds(
+            default_lease_seconds,
+            name="default_lease_seconds",
+            allow_zero=False,
+            max_seconds=_MAX_LEASE_SECONDS,
+        )
+        if isinstance(default_max_attempts, bool) or default_max_attempts < 1:
             raise ValueError("default_max_attempts must be >= 1.")
         self._pool = pool
-        self._default_lease_seconds = float(default_lease_seconds)
+        self._default_lease_seconds = validated_lease
         self._default_max_attempts = default_max_attempts
         self._redactor = redactor or PIIRedactor()
 
@@ -287,10 +336,15 @@ class PGJobQueue:
             raise ValueError("worker_id must be non-empty.")
 
         effective_lease = (
-            self._default_lease_seconds if lease_seconds is None else float(lease_seconds)
+            self._default_lease_seconds
+            if lease_seconds is None
+            else _validate_seconds(
+                lease_seconds,
+                name="lease_seconds",
+                allow_zero=False,
+                max_seconds=_MAX_LEASE_SECONDS,
+            )
         )
-        if effective_lease <= 0:
-            raise ValueError("lease_seconds must be positive.")
 
         contention_retries = 0
         dead_letter_sweeps = 0
@@ -425,10 +479,15 @@ class PGJobQueue:
     ) -> bool:
         """Extend ``lease_until`` only if ``worker_id`` still holds an unexpired lease."""
         effective_lease = (
-            self._default_lease_seconds if lease_seconds is None else float(lease_seconds)
+            self._default_lease_seconds
+            if lease_seconds is None
+            else _validate_seconds(
+                lease_seconds,
+                name="lease_seconds",
+                allow_zero=False,
+                max_seconds=_MAX_LEASE_SECONDS,
+            )
         )
-        if effective_lease <= 0:
-            raise ValueError("lease_seconds must be positive.")
 
         async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
@@ -516,8 +575,8 @@ class PGJobQueue:
         account_id: int,
         conversation_id: int,
         job_kind: ControlJobKind,
+        delivery_id: str,
         payload: Mapping[str, Any] | None = None,
-        delivery_id: str | None = None,
         event_type: str | None = None,
         available_at: datetime | None = None,
         conn: psycopg.AsyncConnection[Any] | None = None,
@@ -525,34 +584,45 @@ class PGJobQueue:
         """Atomically enqueue a high-priority (``priority=0``) HITL control job.
 
         Control jobs (``approval_resume`` or ``approval_expire``) always carry
-        ``message_id=NULL`` and ``priority=0``. When ``conn`` is supplied, the
-        insert runs inside the caller's existing transaction/connection.
+        ``message_id=NULL`` and ``priority=0``. Callers must supply a deterministic
+        idempotency key for ``delivery_id`` (for example ``f"{job_kind}:{proposal_id}"``).
+        Any PII in ``payload`` string values is redacted before persistence into
+        ``audit.agent_jobs.redacted_payload``. When ``conn`` is supplied, an idle
+        connection is automatically wrapped in a transaction so both table inserts
+        commit atomically; if ``conn`` is already inside an open transaction, the
+        caller's transaction is reused without opening a savepoint.
         Returns the created ``job_id`` or ``None`` if ``delivery_id`` already exists.
         """
         if job_kind not in CONTROL_JOB_KINDS:
             raise ValueError(
                 f"Invalid control job_kind '{job_kind}': expected one of {sorted(CONTROL_JOB_KINDS)}."
             )
-        if account_id < 0:
+        if isinstance(account_id, bool) or account_id < 0:
             raise ValueError("account_id must be non-negative.")
-        if conversation_id < 0:
+        if isinstance(conversation_id, bool) or conversation_id < 0:
             raise ValueError("conversation_id must be non-negative.")
 
-        effective_delivery_id = (
-            delivery_id.strip()
-            if delivery_id is not None
-            else f"{job_kind}:{account_id}:{conversation_id}:{uuid.uuid4()}"
-        )
-        if not effective_delivery_id:
-            raise ValueError("delivery_id must be non-empty.")
+        raw_delivery_id: Any = delivery_id
+        if not isinstance(raw_delivery_id, str) or not raw_delivery_id.strip():
+            raise ValueError("delivery_id must be a non-empty deterministic string.")
+        effective_delivery_id = raw_delivery_id.strip()
+
+        if available_at is not None and (
+            available_at.tzinfo is None or available_at.utcoffset() is None
+        ):
+            raise ValueError("available_at must be timezone-aware.")
 
         effective_event_type = event_type.strip() if event_type is not None else job_kind
         if not effective_event_type:
             raise ValueError("event_type must be non-empty.")
 
-        payload_dict = dict(payload) if payload is not None else {}
+        raw_payload_dict = dict(payload) if payload is not None else {}
+        redacted_payload_dict = cast(
+            dict[str, Any],
+            _redact_payload_value(raw_payload_dict, self._redactor),
+        )
         canonical_payload = json.dumps(
-            payload_dict,
+            raw_payload_dict,
             sort_keys=True,
             ensure_ascii=False,
             default=str,
@@ -589,7 +659,7 @@ class PGJobQueue:
                         job_kind,
                         available_at,
                         payload_sha256,
-                        Jsonb(payload_dict),
+                        Jsonb(redacted_payload_dict),
                     ),
                 )
                 row = await cur.fetchone()
@@ -627,6 +697,9 @@ class PGJobQueue:
                 return job_id
 
         if conn is not None:
+            if conn.info.transaction_status == TransactionStatus.IDLE:
+                async with conn.transaction():
+                    return await _insert(conn)
             return await _insert(conn)
 
         async with self._pool.connection() as borrowed_conn, borrowed_conn.transaction():
@@ -643,11 +716,14 @@ class PGJobQueue:
     ) -> bool:
         """Re-queue (optionally with backoff) or dead-letter a failed job under fencing."""
         effective_max = self._default_max_attempts if max_attempts is None else max_attempts
-        if effective_max < 1:
+        if isinstance(effective_max, bool) or effective_max < 1:
             raise ValueError("max_attempts must be >= 1.")
-        effective_delay = float(retry_delay_seconds)
-        if effective_delay < 0:
-            raise ValueError("retry_delay_seconds must be non-negative.")
+        effective_delay = _validate_seconds(
+            retry_delay_seconds,
+            name="retry_delay_seconds",
+            allow_zero=True,
+            max_seconds=_MAX_RETRY_DELAY_SECONDS,
+        )
 
         sanitized_error = sanitize_error_message(error_message, self._redactor)
         trace_id = str(uuid.uuid4())

@@ -72,11 +72,17 @@ ON CONFLICT (v) DO NOTHING;
 
 -- Least-privilege table grants:
 -- - Objects remain owned by superuser (no DDL/CREATE or TRUNCATE for runtime roles).
--- - `agent_app` receives DML-only grants on `langgraph.*`.
+-- - `agent_app` receives DML-only grants exclusively on the three runtime checkpoint tables.
+-- - `langgraph.checkpoint_migrations` is strictly admin-only.
 -- - `PUBLIC` and `mcp_core_app` are explicitly isolated.
 REVOKE CREATE ON SCHEMA langgraph FROM PUBLIC, agent_app, mcp_core_app;
 REVOKE ALL ON ALL TABLES IN SCHEMA langgraph FROM PUBLIC, agent_app, mcp_core_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA langgraph TO agent_app;
+REVOKE ALL ON TABLE langgraph.checkpoint_migrations FROM PUBLIC, agent_app, mcp_core_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+    langgraph.checkpoints,
+    langgraph.checkpoint_blobs,
+    langgraph.checkpoint_writes
+TO agent_app;
 
 -- =============================================================================
 -- 2. Upgrade `audit.agent_jobs` for job kinds, priority, backoff, and nullable message_id
