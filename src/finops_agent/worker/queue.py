@@ -182,6 +182,20 @@ class FencingError(RuntimeError):
     """Raised when a worker loses its lease or attempts a stale-epoch transition."""
 
 
+class DeferJobError(Exception):
+    """Raised by a handler to requeue a job without counting against retry attempts."""
+
+    def __init__(self, delay_seconds: float, reason: str = "deferred") -> None:
+        self.delay_seconds = _validate_seconds(
+            delay_seconds,
+            name="delay_seconds",
+            allow_zero=False,
+            max_seconds=_MAX_RETRY_DELAY_SECONDS,
+        )
+        self.reason = reason.strip() or "deferred"
+        super().__init__(self.reason)
+
+
 class _AdvisoryLockContended(Exception):
     """Internal sentinel raised to roll back row locks when a conversation lock is busy."""
 
@@ -554,6 +568,8 @@ class PGJobQueue:
                   AND status = 'running'
                   AND lease_owner = %s
                   AND fencing_epoch = %s
+                  AND lease_until IS NOT NULL
+                  AND lease_until >= NOW()
                 RETURNING account_id, conversation_id, delivery_id, attempt_count
                 """,
                 (job_id, worker_id, fencing_epoch),
@@ -591,6 +607,88 @@ class PGJobQueue:
                             "delivery_id": delivery_id,
                             "fencing_epoch": fencing_epoch,
                             "attempt_count": attempt_count,
+                        }
+                    ),
+                ),
+            )
+            return True
+
+    async def requeue_deferred_job(
+        self,
+        job_id: uuid.UUID,
+        worker_id: str,
+        fencing_epoch: int,
+        *,
+        delay_seconds: float,
+        reason: str | None = None,
+    ) -> bool:
+        """Re-queue a deferred job under fencing without incrementing ``attempt_count``."""
+        effective_delay = _validate_seconds(
+            delay_seconds,
+            name="delay_seconds",
+            allow_zero=False,
+            max_seconds=_MAX_RETRY_DELAY_SECONDS,
+        )
+        sanitized_reason = (
+            sanitize_error_message(reason, self._redactor)
+            if reason is not None and reason.strip()
+            else "deferred"
+        )
+        trace_id = str(uuid.uuid4())
+        async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE audit.agent_jobs
+                SET status = 'queued',
+                    lease_owner = NULL,
+                    lease_until = NULL,
+                    available_at = NOW() + make_interval(secs => %s),
+                    updated_at = NOW()
+                WHERE job_id = %s
+                  AND status = 'running'
+                  AND lease_owner = %s
+                  AND fencing_epoch = %s
+                  AND lease_until IS NOT NULL
+                  AND lease_until >= NOW()
+                RETURNING account_id, conversation_id, delivery_id, attempt_count
+                """,
+                (effective_delay, job_id, worker_id, fencing_epoch),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return False
+
+            account_id = int(row[0])
+            conversation_id = int(row[1])
+            delivery_id = str(row[2])
+            attempt_count = int(row[3])
+            thread_id = f"conv:{account_id}:{conversation_id}"
+
+            await cur.execute(
+                """
+                INSERT INTO audit.audit_events (
+                    job_id,
+                    trace_id,
+                    thread_id,
+                    event_type,
+                    actor,
+                    payload
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    job_id,
+                    trace_id,
+                    thread_id,
+                    "worker.job_deferred",
+                    worker_id,
+                    Jsonb(
+                        {
+                            "delivery_id": delivery_id,
+                            "fencing_epoch": fencing_epoch,
+                            "attempt_count": attempt_count,
+                            "delay_seconds": effective_delay,
+                            "reason": sanitized_reason,
                         }
                     ),
                 ),

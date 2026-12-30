@@ -443,12 +443,14 @@ class _BaseMCPHTTPClient:
                 "auth": auth,
                 "timeout": timeout,
                 "transport": bridge,
+                "trust_env": False,
             }
         else:
             client_kwargs = {
                 "auth": auth,
                 "timeout": timeout,
                 "event_hooks": {"response": [_capture_response_error]},
+                "trust_env": False,
             }
 
         try:

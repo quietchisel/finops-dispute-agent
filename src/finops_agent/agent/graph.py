@@ -649,7 +649,7 @@ async def inspect_thread_state(graph: Any, config: RunnableConfig) -> ThreadStat
         return ThreadStateInspection("crashed", snap, None, errs)
     if bool(snap.interrupts):
         return ThreadStateInspection("interrupted", snap, snap.interrupts[0], ())
-    if bool(snap.next):
+    if bool(snap.next) or bool(snap.tasks):
         return ThreadStateInspection("in_progress", snap, None, ())
     return ThreadStateInspection("completed", snap, None, ())
 

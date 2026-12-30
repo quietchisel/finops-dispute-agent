@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -28,6 +29,7 @@ from finops_agent.worker.queue import (
     JOB_KIND_APPROVAL_EXPIRE,
     JOB_KIND_APPROVAL_RESUME,
     JOB_KIND_CHATWOOT_MESSAGE,
+    DeferJobError,
     FencingError,
     JobRecord,
 )
@@ -55,6 +57,25 @@ def _extract_customer_query(payload: Mapping[str, Any]) -> str:
     return ""
 
 
+def _checkpoint_belongs_to_job(snapshot: Any, job: JobRecord) -> bool:
+    """Return True when the persisted checkpoint belongs to ``job`` (replay/takeover)."""
+    values = getattr(snapshot, "values", None)
+    if not isinstance(values, Mapping):
+        return False
+    vals = cast(Mapping[str, Any], values)
+    expected_trace_id = f"job-{job.job_id.hex}"
+    if vals.get("trace_id") == expected_trace_id:
+        return True
+    msg_key: int | str = job.message_id if job.message_id is not None else job.delivery_id
+    expected_msg_id = st.make_inbound_message_id(job.account_id, msg_key)
+    raw_messages = vals.get("messages")
+    if isinstance(raw_messages, list):
+        for msg in cast(list[Any], raw_messages):
+            if getattr(msg, "id", None) == expected_msg_id:
+                return True
+    return False
+
+
 class DisputeJobDispatcher:
     """Dispatch claimed ``audit.agent_jobs`` records across the LangGraph dispute machine.
 
@@ -73,17 +94,25 @@ class DisputeJobDispatcher:
         operator_role: OperatorRole = "agent_worker",
         clock: ClockFn = time.time,
         recursion_limit: int = st.DEFAULT_RECURSION_LIMIT,
+        defer_delay_seconds: float = 5.0,
     ) -> None:
         if isinstance(caller_clearance, bool) or caller_clearance < 0:
             raise ValueError("caller_clearance must be a non-negative integer.")
         if isinstance(recursion_limit, bool) or recursion_limit < 2:
             raise ValueError("recursion_limit must be an integer >= 2.")
+        if (
+            isinstance(defer_delay_seconds, bool)
+            or not math.isfinite(defer_delay_seconds)
+            or defer_delay_seconds <= 0.0
+        ):
+            raise ValueError("defer_delay_seconds must be a finite positive number.")
         self._graph = graph
         self._langfuse_client = langfuse_client
         self._caller_clearance = caller_clearance
         self._operator_role: OperatorRole = operator_role
         self._clock = clock
         self._recursion_limit = recursion_limit
+        self._defer_delay_seconds = float(defer_delay_seconds)
 
     def build_run_config(self, job: JobRecord) -> RunnableConfig:
         """Build the LangGraph ``RunnableConfig`` with fencing keys and optional callbacks."""
@@ -144,7 +173,16 @@ class DisputeJobDispatcher:
         }
 
     async def __call__(self, job: JobRecord) -> None:
-        await self.dispatch(job)
+        outcome = await self.dispatch(job)
+        if outcome == "fenced":
+            raise FencingError(
+                f"Job {job.job_id} on thread {job.thread_id} was fenced at epoch {job.fencing_epoch}."
+            )
+        if outcome == "deferred_interrupted":
+            raise DeferJobError(
+                delay_seconds=self._defer_delay_seconds,
+                reason="thread_interrupted",
+            )
 
     async def dispatch(self, job: JobRecord) -> str:
         """Execute a single ``JobRecord`` and return the dispatch outcome label."""
@@ -192,11 +230,13 @@ class DisputeJobDispatcher:
             )
             return "deferred_interrupted"
         if inspection.status in ("crashed", "in_progress"):
+            same_job = _checkpoint_belongs_to_job(inspection.snapshot, job)
             logger.info(
-                "Recovering thread=%s from status=%s for job=%s",
+                "Recovering thread=%s from status=%s for job=%s (same_job=%s)",
                 job.thread_id,
                 inspection.status,
                 job.job_id,
+                same_job,
             )
             await run_dispute_turn(
                 self._graph,
@@ -204,7 +244,22 @@ class DisputeJobDispatcher:
                 config,
                 recursion_limit=self._recursion_limit,
             )
-            return "recovered"
+            if same_job:
+                return "recovered"
+
+            settled = await inspect_thread_state(self._graph, config)
+            if settled.status == "interrupted":
+                logger.info(
+                    "Deferring chatwoot_message job=%s thread=%s after recovering prior job into interrupt",
+                    job.job_id,
+                    job.thread_id,
+                )
+                return "deferred_interrupted"
+            if settled.status not in ("completed", "never_run"):
+                raise RuntimeError(
+                    f"Recovering prior job on thread {job.thread_id} left unexpected status "
+                    f"{settled.status!r} before running job {job.job_id}."
+                )
 
         initial_state = self._build_initial_state(job)
         await run_dispute_turn(

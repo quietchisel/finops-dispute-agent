@@ -299,7 +299,7 @@ services:
     cap_drop:
       - ALL
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,size=64m
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 35s
@@ -313,6 +313,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       FINOPS_AGENT_EMERGENCY_STOP: ${FINOPS_AGENT_EMERGENCY_STOP:-false}
       APPROVAL_TIMEOUT_HOURS: ${APPROVAL_TIMEOUT_HOURS:-24}
+      PII_VAULT_TTL_HOURS: ${PII_VAULT_TTL_HOURS:-72}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-finops_agent}

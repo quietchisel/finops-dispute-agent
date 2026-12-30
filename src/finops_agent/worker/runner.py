@@ -12,7 +12,13 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 from finops_agent.privacy import PIIRedactor
-from finops_agent.worker.queue import FencingError, JobRecord, PGJobQueue, sanitize_error_message
+from finops_agent.worker.queue import (
+    DeferJobError,
+    FencingError,
+    JobRecord,
+    PGJobQueue,
+    sanitize_error_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +329,48 @@ class AsyncJobWorker:
                 slot_worker_id,
                 job.fencing_epoch,
             )
+            return
+        except DeferJobError as exc:
+            await _stop_heartbeat()
+            if fenced_event.is_set():
+                return
+            try:
+                requeued = await self._queue.requeue_deferred_job(
+                    job.job_id,
+                    slot_worker_id,
+                    job.fencing_epoch,
+                    delay_seconds=exc.delay_seconds,
+                    reason=exc.reason,
+                )
+            except asyncio.CancelledError:
+                raise
+            except FencingError:
+                fenced_event.set()
+                logger.warning(
+                    "Deferred requeue hit FencingError; exiting cleanly job=%s worker=%s epoch=%d",
+                    job.job_id,
+                    slot_worker_id,
+                    job.fencing_epoch,
+                )
+                return
+            except Exception as requeue_exc:
+                logger.error(
+                    "Failed to persist requeue_deferred_job for "
+                    "job=%s worker=%s epoch=%d error_type=%s",
+                    job.job_id,
+                    slot_worker_id,
+                    job.fencing_epoch,
+                    type(requeue_exc).__name__,
+                )
+                return
+            if not requeued:
+                logger.warning(
+                    "Deferred requeue blocked by fencing_epoch or expired lease "
+                    "job=%s worker=%s epoch=%d",
+                    job.job_id,
+                    slot_worker_id,
+                    job.fencing_epoch,
+                )
             return
         except Exception as exc:
             await _stop_heartbeat()
