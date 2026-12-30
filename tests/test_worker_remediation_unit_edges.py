@@ -158,28 +158,33 @@ class _Persister:
         )
 
 
+class _StubQueue:
+    def __init__(self, job: JobRecord | None = None, events: list[str] | None = None) -> None:
+        self._job = job
+        self.events: list[str] = events if events is not None else []
+
+    async def claim_next_job(self, *_args: Any, **_kwargs: Any) -> JobRecord:
+        return self._job if self._job is not None else _make_job()
+
+    async def renew_lease(self, *_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    async def complete_job(self, *_args: Any, **_kwargs: Any) -> bool:
+        self.events.append("complete")
+        return True
+
+    async def fail_job(self, *_args: Any, **_kwargs: Any) -> bool:
+        self.events.append("fail")
+        return True
+
+    async def requeue_deferred_job(self, *_args: Any, **_kwargs: Any) -> bool:
+        self.events.append("requeue")
+        return True
+
+
 @pytest.mark.asyncio
 async def test_f01_dispatcher_call_raises_fencing_error_and_worker_skips_complete_fail() -> None:
     events: list[str] = []
-
-    class _Queue:
-        async def claim_next_job(self, *_args: Any, **_kwargs: Any) -> JobRecord:
-            return _make_job()
-
-        async def renew_lease(self, *_args: Any, **_kwargs: Any) -> bool:
-            return True
-
-        async def complete_job(self, *_args: Any, **_kwargs: Any) -> bool:
-            events.append("complete")
-            return True
-
-        async def fail_job(self, *_args: Any, **_kwargs: Any) -> bool:
-            events.append("fail")
-            return True
-
-        async def requeue_deferred_job(self, *_args: Any, **_kwargs: Any) -> bool:
-            events.append("requeue")
-            return True
 
     class _FencingGraph:
         async def aget_state(self, _cfg: Any) -> Any:
@@ -194,7 +199,7 @@ async def test_f01_dispatcher_call_raises_fencing_error_and_worker_skips_complet
         await dispatcher(job)
 
     worker = AsyncJobWorker(
-        cast(Any, _Queue()),
+        cast(Any, _StubQueue(events=events)),
         dispatcher,
         concurrency=1,
         lease_seconds=10.0,
@@ -329,8 +334,9 @@ class _FailNextAputSaver(MemorySaver):
         return await super().aput(config, checkpoint, metadata, new_versions)
 
 
-@pytest.mark.asyncio
-async def test_f03_aput_failure_after_aput_writes_recovers_execute_action_once() -> None:
+def _build_l2_graph(
+    saver: MemorySaver,
+) -> tuple[Any, _WriteExec, DeterministicFakeChatModel]:
     settings = _settings()
     l2_json = json.dumps(
         {
@@ -362,7 +368,6 @@ async def test_f03_aput_failure_after_aput_writes_recovers_execute_action_once()
         ]
     )
     writer = _WriteExec()
-    saver = _FailNextAputSaver()
     graph = build_dispute_graph(
         llm_router=LLMRouter(primary=llm),
         read_executor=_ReadExec(),
@@ -371,6 +376,13 @@ async def test_f03_aput_failure_after_aput_writes_recovers_execute_action_once()
         settings=settings,
         checkpointer=saver,
     )
+    return graph, writer, llm
+
+
+@pytest.mark.asyncio
+async def test_f03_aput_failure_after_aput_writes_recovers_execute_action_once() -> None:
+    saver = _FailNextAputSaver()
+    graph, writer, _ = _build_l2_graph(saver)
     dispatcher = DisputeJobDispatcher(graph=graph)
 
     job_msg = _make_job(job_kind=JOB_KIND_CHATWOOT_MESSAGE)
@@ -406,16 +418,6 @@ async def test_f04_new_message_recovers_earlier_crashed_job_and_executes_or_defe
             "action_type": "none",
             "cited_chunk_ids": ["FINOPS-POL-001:v2:c0"],
             "draft_note": "已依据 FINOPS-POL-001:v2:c0 完成核验。",
-        },
-        ensure_ascii=False,
-    )
-    l2_json = json.dumps(
-        {
-            "action_type": "issue_dispute_adjustment",
-            "amount_cents": 150_000,
-            "merchant_name": "MERCH",
-            "cited_chunk_ids": ["FINOPS-POL-001:v2:c0"],
-            "draft_note": "已依据 FINOPS-POL-001:v2:c0 提交 L2 调账。",
         },
         ensure_ascii=False,
     )
@@ -456,34 +458,8 @@ async def test_f04_new_message_recovers_earlier_crashed_job_and_executes_or_defe
 
     # Case B: job_1 crashed before HITL interrupt -> job_2 recovers job_1 into interrupt
     # and returns "deferred_interrupted" (DeferJobError via __call__).
-    llm_b = DeterministicFakeChatModel(
-        script=[
-            LLMResponse(
-                content="查账户和政策",
-                model="m",
-                provider="p",
-                tool_calls=(
-                    {
-                        "id": "tc1",
-                        "name": "get_account_summary",
-                        "args": {"core_account_id": "ACC-R1"},
-                    },
-                    {"id": "tc2", "name": "search_policies", "args": {"query": "调账"}},
-                ),
-            ),
-            LLMResponse(content="done", model="m", provider="p"),
-            LLMResponse(content=l2_json, model="m", provider="p"),
-        ]
-    )
     saver_b = _FailNextAputSaver()
-    graph_b = build_dispute_graph(
-        llm_router=LLMRouter(primary=llm_b),
-        read_executor=_ReadExec(),
-        write_executor=_WriteExec(),
-        proposal_persister=_Persister(settings),
-        settings=settings,
-        checkpointer=saver_b,
-    )
+    graph_b, _, _ = _build_l2_graph(saver_b)
     dispatcher_b = DisputeJobDispatcher(graph=graph_b, defer_delay_seconds=3.0)
     j1b = _make_job(message_id=201, payload={"redacted_content": "l2-one"})
     saver_b.aput_writes_seen = 0
@@ -574,3 +550,42 @@ def test_f06_docker_compose_agent_worker_tmpfs_and_pii_vault_ttl() -> None:
         services["agent-worker"]["environment"]["PII_VAULT_TTL_HOURS"]
         == "${PII_VAULT_TTL_HOURS:-72}"
     )
+
+
+@pytest.mark.asyncio
+async def test_p1_1_same_job_interrupted_completes_without_replay_after_approval() -> None:
+    graph, writer, llm = _build_l2_graph(MemorySaver())
+    dispatcher = DisputeJobDispatcher(graph=graph)
+    job_msg = _make_job(job_kind=JOB_KIND_CHATWOOT_MESSAGE, message_id=501)
+    assert await dispatcher.dispatch(job_msg) == "completed"
+    assert (await inspect_thread_state(graph, dispatcher.build_run_config(job_msg))).status == (
+        "interrupted"
+    )
+    calls_before_replay = len(llm.calls)
+    # Replaying the exact same job returns "already_interrupted" and completes cleanly via worker.
+    assert await dispatcher.dispatch(job_msg) == "already_interrupted"
+    queue = _StubQueue(job=job_msg)
+    worker = AsyncJobWorker(
+        cast(Any, queue), dispatcher, concurrency=1, lease_seconds=10.0, heartbeat_seconds=2.0
+    )
+    assert await worker.run_once() is True
+    assert queue.events == ["complete"]
+    # A genuinely newer message on the same interrupted thread still defers.
+    newer_job = _make_job(job_kind=JOB_KIND_CHATWOOT_MESSAGE, message_id=502)
+    with pytest.raises(DeferJobError):
+        await dispatcher(newer_job)
+    # After approval finishes, job_msg was neither deferred nor re-executed.
+    pid = "33333333-4444-5555-6666-777777777777"
+    job_resume = _make_job(
+        job_kind=JOB_KIND_APPROVAL_RESUME,
+        payload={"proposal_id": pid, "status": "approved", "operator_ids": ["op-1"]},
+    )
+    assert await dispatcher.dispatch(job_resume) == "resumed"
+    assert writer.calls == 1
+    assert len(llm.calls) == calls_before_replay
+
+
+def test_p2_3_dispatcher_rejects_defer_delay_above_upper_bound() -> None:
+    with pytest.raises(ValueError, match="defer_delay_seconds"):
+        DisputeJobDispatcher(graph=object(), defer_delay_seconds=90000.0)
+    assert DisputeJobDispatcher(graph=object(), defer_delay_seconds=86400.0) is not None

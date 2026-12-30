@@ -37,6 +37,7 @@ from finops_agent.worker.queue import (
 logger = logging.getLogger(__name__)
 
 ClockFn = Callable[[], float]
+_MAX_DEFER_DELAY_SECONDS = 86400.0
 
 
 def _extract_proposal_id(payload: Mapping[str, Any]) -> str | None:
@@ -104,8 +105,12 @@ class DisputeJobDispatcher:
             isinstance(defer_delay_seconds, bool)
             or not math.isfinite(defer_delay_seconds)
             or defer_delay_seconds <= 0.0
+            or defer_delay_seconds > _MAX_DEFER_DELAY_SECONDS
         ):
-            raise ValueError("defer_delay_seconds must be a finite positive number.")
+            raise ValueError(
+                "defer_delay_seconds must be a finite positive number "
+                f"<= {_MAX_DEFER_DELAY_SECONDS:g} seconds."
+            )
         self._graph = graph
         self._langfuse_client = langfuse_client
         self._caller_clearance = caller_clearance
@@ -223,6 +228,13 @@ class DisputeJobDispatcher:
     async def _dispatch_message(self, job: JobRecord, config: RunnableConfig) -> str:
         inspection = await inspect_thread_state(self._graph, config)
         if inspection.status == "interrupted":
+            if _checkpoint_belongs_to_job(inspection.snapshot, job):
+                logger.info(
+                    "chatwoot_message job=%s thread=%s already reached pending HITL interrupt; completing",
+                    job.job_id,
+                    job.thread_id,
+                )
+                return "already_interrupted"
             logger.info(
                 "Deferring chatwoot_message job=%s thread=%s due to pending HITL interrupt",
                 job.job_id,
