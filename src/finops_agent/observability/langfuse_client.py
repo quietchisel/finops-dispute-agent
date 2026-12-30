@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import json
+import logging
+import math
+import threading
 from collections.abc import Mapping, Sequence
 from typing import Any, Final, cast
 
@@ -14,6 +18,8 @@ from langfuse.types import TraceContext
 from finops_agent.config import Settings, is_production_env
 from finops_agent.observability.masking import build_langfuse_mask_fn, build_mask_otel_spans_fn
 from finops_agent.privacy.redactor import PIIRedactor
+
+logger = logging.getLogger(__name__)
 
 MAX_LANGFUSE_METADATA_VALUE_CHARS: Final[int] = 200
 _RESERVED_KEYS: Final[frozenset[str]] = frozenset(
@@ -94,6 +100,105 @@ def init_langfuse_client(
             )
         _assert_no_unmasked_global_singleton()
     return client
+
+
+def _unregister_langfuse_atexit(client: Any) -> None:
+    """Unregister Langfuse's synchronous atexit shutdown handler if present."""
+    resources: object = getattr(client, "_resources", None)
+    if resources is None:
+        return
+    shutdown_hook: object = getattr(resources, "shutdown", None)
+    if callable(shutdown_hook):
+        atexit.unregister(shutdown_hook)
+
+
+def _deregister_langfuse_resources(client: Any) -> None:
+    """Remove a shut-down client's resource manager from Langfuse's singleton registry."""
+    resources: object = getattr(client, "_resources", None)
+    if resources is None:
+        return
+    instances_obj: object = getattr(type(resources), "_instances", None)
+    if not isinstance(instances_obj, dict):
+        return
+    instances = cast(dict[Any, Any], instances_obj)
+
+    def _remove() -> None:
+        raw_pk: object = getattr(resources, "public_key", None)
+        if raw_pk is not None and instances.get(raw_pk) is resources:
+            instances.pop(raw_pk, None)
+            return
+        for key, value in list(instances.items()):
+            if value is resources:
+                instances.pop(key, None)
+
+    lock: object = getattr(type(resources), "_lock", None)
+    if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+        with cast(Any, lock):
+            _remove()
+    else:
+        _remove()
+
+
+def shutdown_langfuse_client(
+    client: Any | None,
+    *,
+    timeout_seconds: float = 3.0,
+) -> bool:
+    """Flush and shut down a Langfuse client within a hard timeout without hanging exit."""
+    if isinstance(timeout_seconds, bool) or not math.isfinite(float(timeout_seconds)):
+        raise ValueError("timeout_seconds must be a finite positive number.")
+    effective_timeout = float(timeout_seconds)
+    if effective_timeout <= 0.0:
+        raise ValueError("timeout_seconds must be positive.")
+
+    if client is None:
+        return True
+
+    _unregister_langfuse_atexit(client)
+    errors: list[BaseException] = []
+
+    def _run_shutdown() -> None:
+        try:
+            flush_fn: object = getattr(client, "flush", None)
+            if callable(flush_fn):
+                flush_fn()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            try:
+                shutdown_fn: object = getattr(client, "shutdown", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
+            except Exception as exc:
+                errors.append(exc)
+
+    worker = threading.Thread(
+        target=_run_shutdown,
+        name="langfuse-bounded-shutdown",
+        daemon=True,
+    )
+    try:
+        worker.start()
+        worker.join(timeout=effective_timeout)
+    finally:
+        _unregister_langfuse_atexit(client)
+        _deregister_langfuse_resources(client)
+
+    if worker.is_alive():
+        logger.warning(
+            "langfuse_shutdown_timeout timeout_seconds=%.2f",
+            effective_timeout,
+        )
+        return False
+
+    if errors:
+        logger.warning(
+            "langfuse_shutdown_error error_type=%s",
+            type(errors[0]).__name__,
+        )
+        return False
+
+    return True
 
 
 def create_session_callback_handler(

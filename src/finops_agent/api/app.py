@@ -14,6 +14,10 @@ from mcp.server.transport_security import TransportSecuritySettings
 from psycopg_pool import AsyncConnectionPool
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from finops_agent.api.approvals import (
+    InternalHostSecurityMiddleware,
+    create_hitl_approval_app,
+)
 from finops_agent.api.health import (
     EXPECTED_SCHEMAS,
     DatabaseHealth,
@@ -24,6 +28,7 @@ from finops_agent.api.health import (
 )
 from finops_agent.api.webhooks import (
     ClockFn,
+    WebhookClosureHandler,
     WebhookIntakeHandler,
     create_chatwoot_webhook_router,
 )
@@ -31,6 +36,7 @@ from finops_agent.config import Settings
 from finops_agent.mcp.chatwoot_client import ChatwootPrivateNoteClient
 from finops_agent.mcp.context import MCPInternalSecurityMiddleware
 from finops_agent.mcp.servers import build_read_mcp_server, build_write_mcp_server
+from finops_agent.observability import init_langfuse_client, shutdown_langfuse_client
 from finops_agent.rag.clients import (
     DashScopeEmbeddingClient,
     DashScopeRerankClient,
@@ -39,6 +45,7 @@ from finops_agent.rag.clients import (
 from finops_agent.rag.retriever import HybridRetriever
 from finops_agent.rag.tokenizer import FinOpsTokenizer
 
+_POOL_CHECK_CONNECTION = AsyncConnectionPool.check_connection
 _MCP_MOUNT_PATHS = frozenset({"/internal/mcp/read", "/internal/mcp/write"})
 _MCP_INTERNAL_ALLOWED_HOSTS: tuple[str, ...] = (
     "127.0.0.1",
@@ -78,10 +85,12 @@ def create_app(
     settings: Settings | None = None,
     db_probe: DatabaseProbe | None = None,
     webhook_intake_handler: WebhookIntakeHandler | None = None,
+    webhook_closure_handler: WebhookClosureHandler | None = None,
     clock: ClockFn | None = None,
     rag_tokenizer: FinOpsTokenizer | None = None,
     preload_tokenizer: bool = True,
     http_client: httpx.AsyncClient | None = None,
+    agent_pool: AsyncConnectionPool[Any] | None = None,
     mcp_core_pool: AsyncConnectionPool[Any] | None = None,
     chatwoot_client: ChatwootPrivateNoteClient | None = None,
     rag_retriever: HybridRetriever | None = None,
@@ -210,18 +219,36 @@ def create_app(
             if owns_http_client:
                 stack.push_async_callback(managed_http_client.aclose)
 
+            active_langfuse_client = init_langfuse_client(resolved_settings)
+            application.state.langfuse_client = active_langfuse_client
+            if active_langfuse_client is not None:
+
+                async def _close_langfuse(target_client: Any = active_langfuse_client) -> None:
+                    await asyncio.to_thread(
+                        shutdown_langfuse_client,
+                        target_client,
+                        timeout_seconds=3.0,
+                    )
+                    application.state.langfuse_client = None
+
+                stack.push_async_callback(_close_langfuse)
+
             chatwoot_holder.append(active_chatwoot_client)
             stack.callback(chatwoot_holder.clear)
 
             retriever_holder.append(active_retriever)
             stack.callback(retriever_holder.clear)
 
-            if db_probe is None and conninfo:
+            if agent_pool is not None:
+                pool_holder.append(agent_pool)
+                stack.callback(pool_holder.clear)
+            elif db_probe is None and conninfo:
                 pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
                     conninfo=conninfo,
                     min_size=0,
                     max_size=10,
                     open=False,
+                    check=_POOL_CHECK_CONNECTION,
                     kwargs={
                         "connect_timeout": resolved_settings.db_connect_timeout_seconds,
                         "autocommit": True,
@@ -245,6 +272,7 @@ def create_app(
                     min_size=0,
                     max_size=10,
                     open=False,
+                    check=_POOL_CHECK_CONNECTION,
                     kwargs={
                         "connect_timeout": resolved_settings.db_connect_timeout_seconds,
                         "autocommit": True,
@@ -261,6 +289,7 @@ def create_app(
 
                 stack.push_async_callback(_close_core_pool)
 
+            application.state.agent_pool = _get_agent_pool()
             application.state.mcp_core_pool = _get_core_pool()
 
             await stack.enter_async_context(read_mcp_server.session_manager.run())
@@ -319,8 +348,22 @@ def create_app(
             pool_holder=pool_holder,
             conninfo=conninfo,
             intake_handler=webhook_intake_handler,
+            closure_handler=webhook_closure_handler,
             clock=clock,
         )
+    )
+
+    hitl_app = create_hitl_approval_app(pool_provider=_get_agent_pool)
+    application.mount(
+        "/internal/hitl",
+        MCPInternalSecurityMiddleware(
+            InternalHostSecurityMiddleware(
+                hitl_app,
+                allowed_hosts=allowed_hosts,
+            ),
+            settings=resolved_settings,
+            clock=clock,
+        ),
     )
 
     application.mount(
