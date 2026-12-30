@@ -9,7 +9,7 @@ import json
 import threading
 import time
 import uuid
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import httpx
 import pytest
@@ -276,3 +276,79 @@ async def test_f06_temp_pool_open_honors_timeout_and_closes_on_cancel(
 
     assert open_kwargs == [{"wait": True, "timeout": 4.0}]
     assert closed_count == 1
+
+    conn_timeouts: list[Any] = []
+
+    class _FakeCursor:
+        rowcount = 0
+
+        async def __aenter__(self) -> _FakeCursor:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def execute(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def fetchone(self) -> tuple[Any, ...]:
+            return (0,)
+
+        async def fetchall(self) -> list[tuple[Any, ...]]:
+            return []
+
+    class _FakeTx:
+        async def __aenter__(self) -> _FakeTx:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+    class _FakeConn:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    class _TimeoutRecordingPool:
+        @staticmethod
+        async def check_connection(_conn: Any) -> None:
+            return None
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        async def open(self, **kwargs: Any) -> None:
+            return None
+
+        def connection(self, timeout: float | None = None) -> Any:
+            conn_timeouts.append(timeout)
+
+            class _CM:
+                async def __aenter__(self) -> _FakeConn:
+                    return _FakeConn()
+
+                async def __aexit__(self, *_exc: Any) -> None:
+                    return None
+
+            return _CM()
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(webhooks_module, "AsyncConnectionPool", _TimeoutRecordingPool)
+
+    from finops_agent.privacy.vault import FernetVaultCipher, PIIVault
+
+    vault = PIIVault(FernetVaultCipher(Fernet.generate_key().decode("ascii")), ttl_hours=72)
+    fake_pool = _TimeoutRecordingPool()
+    await webhooks_module.purge_resolved_conversation(
+        cast(Any, fake_pool),
+        vault,
+        account_id=1,
+        conversation_id=99,
+        delivery_id="deliv-f06-conn-timeout",
+        connect_timeout_seconds=4.0,
+    )
+    assert conn_timeouts == [4.0]

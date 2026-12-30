@@ -310,6 +310,7 @@ async def test_f02_concurrent_claim_next_job_vs_purge_no_deadlock() -> None:
                     )
 
                 results = await asyncio.gather(_claim(), _purge())
+                assert results[0] is None or results[0].account_id == account_id
                 assert results[1].thread_id == thread_id
 
             async with pool.connection() as conn, conn.cursor() as cur:
@@ -322,8 +323,8 @@ async def test_f02_concurrent_claim_next_job_vs_purge_no_deadlock() -> None:
                     (account_id, conv_id),
                 )
                 row = await cur.fetchone()
-                # Final purge must have terminated any queued/running jobs unless claim won after.
-                assert row is not None and int(row[0]) <= 1
+                # Every iteration seeds one job and purges both queued and running rows.
+                assert row is not None and int(row[0]) == 0
     finally:
         await _cleanup(admin_dsn, account_id=account_id, proposal_ids=[], thread_like=thread_id)
 
@@ -424,29 +425,22 @@ async def test_f03_approved_proposal_revoked_and_concurrent_race_clean() -> None
                     )
 
                 await asyncio.gather(_decide(), _watch(), _close())
-                # If decision/watchdog won strictly after close completed, re-closing is idempotent.
-                await purge_resolved_conversation(
-                    pool,
-                    vault,
-                    account_id=account_id,
-                    conversation_id=race_conv,
-                    delivery_id=f"deliv-f03-settle-{idx}",
-                )
 
                 async with pool.connection() as conn, conn.cursor() as cur:
                     await cur.execute(
-                        "SELECT status FROM audit.hitl_proposals WHERE proposal_id = %s",
+                        "SELECT status, executed_at FROM audit.hitl_proposals WHERE proposal_id = %s",
                         (pid,),
                     )
                     pr = await cur.fetchone()
-                    assert pr is not None and str(pr[0]) != "approved"
+                    assert pr is not None and str(pr[0]) == "expired"
+                    assert pr[1] is None
 
                     await cur.execute(
                         """
                         SELECT COUNT(*) FROM audit.agent_jobs
                         WHERE account_id = %s AND conversation_id = %s
                           AND job_kind IN ('approval_resume', 'approval_expire')
-                          AND status = 'queued'
+                          AND status IN ('queued', 'running')
                         """,
                         (account_id, race_conv),
                     )

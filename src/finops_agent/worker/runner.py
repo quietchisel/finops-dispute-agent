@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import socket
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 
 from finops_agent.privacy import PIIRedactor
-from finops_agent.worker.queue import JobRecord, PGJobQueue, sanitize_error_message
+from finops_agent.worker.queue import FencingError, JobRecord, PGJobQueue, sanitize_error_message
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class AsyncJobWorker:
         heartbeat_seconds: float = 30,
         poll_interval_seconds: float = 0.2,
         max_attempts: int = 3,
+        drain_timeout_seconds: float = 25.0,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be >= 1.")
@@ -52,6 +54,12 @@ class AsyncJobWorker:
             raise ValueError("poll_interval_seconds must be positive.")
         if max_attempts < 1:
             raise ValueError("max_attempts must be >= 1.")
+        if (
+            isinstance(drain_timeout_seconds, bool)
+            or not math.isfinite(drain_timeout_seconds)
+            or drain_timeout_seconds < 0.0
+        ):
+            raise ValueError("drain_timeout_seconds must be a finite non-negative number.")
 
         self._queue = queue
         self._handler = handler
@@ -65,6 +73,7 @@ class AsyncJobWorker:
         self._heartbeat_seconds = float(heartbeat_seconds)
         self._poll_interval_seconds = float(poll_interval_seconds)
         self._max_attempts = max_attempts
+        self._drain_timeout_seconds = float(drain_timeout_seconds)
         self._redactor = PIIRedactor()
 
         self._stop_event = asyncio.Event()
@@ -96,14 +105,31 @@ class AsyncJobWorker:
         finally:
             self._slot_tasks.clear()
 
-    async def stop(self) -> None:
-        """Signal graceful shutdown and cancel/await all active worker slots."""
+    async def stop(self, *, drain_timeout_seconds: float | None = None) -> None:
+        """Two-phase graceful shutdown: stop claiming, drain in-flight jobs, then cancel stragglers."""
+        if drain_timeout_seconds is None:
+            effective_drain = self._drain_timeout_seconds
+        else:
+            if (
+                isinstance(drain_timeout_seconds, bool)
+                or not math.isfinite(drain_timeout_seconds)
+                or drain_timeout_seconds < 0.0
+            ):
+                raise ValueError("drain_timeout_seconds must be a finite non-negative number.")
+            effective_drain = float(drain_timeout_seconds)
+
+        # Phase 1: signal idle slots to stop claiming new jobs while active jobs drain.
         self._stop_event.set()
         if not self._slot_tasks:
             return
 
         tasks = list(self._slot_tasks)
-        for task in tasks:
+        pending: set[asyncio.Task[None]] = {t for t in tasks if not t.done()}
+        if pending and effective_drain > 0.0:
+            _done, pending = await asyncio.wait(pending, timeout=effective_drain)
+
+        # Phase 2: cancel only straggler tasks remaining after the drain timeout.
+        for task in pending:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -274,9 +300,7 @@ class AsyncJobWorker:
         except asyncio.CancelledError:
             await _stop_heartbeat()
             current_task = asyncio.current_task()
-            outer_cancelled = self._stop_event.is_set() or (
-                current_task is not None and current_task.cancelling() > 0
-            )
+            outer_cancelled = current_task is not None and current_task.cancelling() > 0
             if outer_cancelled:
                 raise
             if fenced_event.is_set():
@@ -287,6 +311,17 @@ class AsyncJobWorker:
                 job,
                 slot_worker_id,
                 "CancelledError: handler_cancelled",
+            )
+            return
+        except FencingError:
+            await _stop_heartbeat()
+            fenced_event.set()
+            logger.warning(
+                "Handler raised FencingError; exiting without overwriting newer epoch "
+                "job=%s worker=%s epoch=%d",
+                job.job_id,
+                slot_worker_id,
+                job.fencing_epoch,
             )
             return
         except Exception as exc:

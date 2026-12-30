@@ -282,6 +282,12 @@ def build_dispute_graph(
                 else txt
             )
             dec = AdjudicationDecision.model_validate_json(clean)
+        except GraphBubbleUp:
+            raise
+        except (ValidationError, ValueError, Exception):
+            return {**base, "structured_retries": s.get("structured_retries", 0) + 1}
+
+        try:
             risk, req_a, rsn = (
                 await risk_classifier(s, dec)
                 if risk_classifier
@@ -294,7 +300,7 @@ def build_dispute_graph(
                 **base,
                 "consecutive_policy_denials": s.get("consecutive_policy_denials", 0) + 1,
             }
-        except (ValidationError, ValueError, Exception):
+        except ValueError:
             return {**base, "structured_retries": s.get("structured_retries", 0) + 1}
         return {
             **base,

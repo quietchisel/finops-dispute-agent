@@ -256,6 +256,22 @@ services:
       RERANK_MODEL: ${RERANK_MODEL:-gte-rerank-v2}
       RERANK_API_KEY: ${RERANK_API_KEY:-}
       JIEBA_CACHE_FILE: ${JIEBA_CACHE_FILE:-/app/jieba.cache}
+      MCP_INTERNAL_BASE_URL: ${MCP_INTERNAL_BASE_URL:-http://agent:8000}
+      LLM_PRIMARY_BASE_URL: ${LLM_PRIMARY_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_PRIMARY_MODEL: ${LLM_PRIMARY_MODEL:-DeepSeek-V4.1-Flash}
+      LLM_PRIMARY_API_KEY: ${LLM_PRIMARY_API_KEY:-}
+      LLM_FALLBACK_BASE_URL: ${LLM_FALLBACK_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-Qwen4-Max}
+      LLM_FALLBACK_API_KEY: ${LLM_FALLBACK_API_KEY:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30.0}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-2}
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      LANGFUSE_MASK_OTEL_SPANS: ${LANGFUSE_MASK_OTEL_SPANS:-true}
+      WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-90}
+      WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-30}
     ports:
       - "127.0.0.1:${AGENT_PORT:-8000}:8000"
     networks:
@@ -271,6 +287,71 @@ services:
       timeout: 6s
       retries: 10
       start_period: 10s
+
+  agent-worker:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile
+    restart: unless-stopped
+    mem_limit: 512m
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      agent:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      FINOPS_AGENT_EMERGENCY_STOP: ${FINOPS_AGENT_EMERGENCY_STOP:-false}
+      APPROVAL_TIMEOUT_HOURS: ${APPROVAL_TIMEOUT_HOURS:-24}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-finops_agent}
+      POSTGRES_USER: ${POSTGRES_USER:-agent_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-2}
+      MCP_CONTEXT_HMAC_SECRET: ${MCP_CONTEXT_HMAC_SECRET:-}
+      PROPOSAL_HMAC_SECRET: ${PROPOSAL_HMAC_SECRET:-}
+      MCP_INTERNAL_BASE_URL: ${MCP_INTERNAL_BASE_URL:-http://agent:8000}
+      MCP_HTTP_TIMEOUT_SECONDS: ${MCP_HTTP_TIMEOUT_SECONDS:-30.0}
+      HITL_L1_MAX_AMOUNT_CENTS: ${HITL_L1_MAX_AMOUNT_CENTS:-50000}
+      HITL_L2_MAX_AMOUNT_CENTS: ${HITL_L2_MAX_AMOUNT_CENTS:-500000}
+      HITL_DAILY_FREQUENCY_LIMIT: ${HITL_DAILY_FREQUENCY_LIMIT:-3}
+      HITL_SPLIT_WINDOW_HOURS: ${HITL_SPLIT_WINDOW_HOURS:-24}
+      TOOL_OUTPUT_INLINE_MAX_CHARS: ${TOOL_OUTPUT_INLINE_MAX_CHARS:-10000}
+      LLM_PRIMARY_BASE_URL: ${LLM_PRIMARY_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_PRIMARY_MODEL: ${LLM_PRIMARY_MODEL:-DeepSeek-V4.1-Flash}
+      LLM_PRIMARY_API_KEY: ${LLM_PRIMARY_API_KEY:-}
+      LLM_FALLBACK_BASE_URL: ${LLM_FALLBACK_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-Qwen4-Max}
+      LLM_FALLBACK_API_KEY: ${LLM_FALLBACK_API_KEY:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30.0}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-2}
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      LANGFUSE_MASK_OTEL_SPANS: ${LANGFUSE_MASK_OTEL_SPANS:-true}
+      WORKER_LEASE_SECONDS: ${WORKER_LEASE_SECONDS:-90}
+      WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-30}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-0.2}
+      WORKER_DRAIN_TIMEOUT_SECONDS: ${WORKER_DRAIN_TIMEOUT_SECONDS:-25.0}
+      WORKER_WATCHDOG_INTERVAL_SECONDS: ${WORKER_WATCHDOG_INTERVAL_SECONDS:-60.0}
+      WORKER_MAX_ATTEMPTS: ${WORKER_MAX_ATTEMPTS:-3}
+    command: ["python", "-m", "finops_agent.worker"]
+    networks:
+      - db_internal
+      - app_ingress
 
 networks:
   db_internal:

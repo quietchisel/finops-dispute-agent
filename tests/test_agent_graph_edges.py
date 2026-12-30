@@ -39,6 +39,7 @@ from finops_agent.mcp.core_banking import (
     InvalidStateTransitionError,
 )
 from finops_agent.mcp.governance import compute_proposal_hash
+from finops_agent.mcp.redaction import enforce_output_budget
 from finops_agent.worker.queue import FencingError
 
 
@@ -385,8 +386,8 @@ def test_p1_5_low_clearance_fallback_never_leaks_finops_risk_chunk_ids() -> None
 async def test_p1_6_investigate_chinese_truncation_within_budget_and_pii_safe() -> None:
     cap = 1000
     settings = _settings(max_chars=cap)
-    # Place PII:ID_CARD_1 across multiple offsets near the 1000-char JSON budget inside Chinese text.
-    long_cn = ("中文争议政策条款说明" * 80) + "PII:ID_CARD_1" + ("后续补充条款说明文字" * 200)
+    # Place PII:ID_CARD_1 across best_cut=883 inside Chinese text so fallback snaps before "PII:".
+    long_cn = ("中文争议政策条款说明" * 78) + "PII:ID_CARD_1" + ("后续补充条款说明文字" * 200)
     fake_llm = DeterministicFakeChatModel(
         script=[
             LLMResponse(
@@ -432,7 +433,14 @@ async def test_p1_6_investigate_chinese_truncation_within_budget_and_pii_safe() 
     parsed = json.loads(body)
     assert parsed["truncated"] is True
     preview = str(parsed.get("preview", body))
+    assert "PII:ID_CARD_1" not in preview
+    assert "PII:" not in preview
     assert not re.search(r"PII:(?!(?:ID_CARD|BANK_CARD|PHONE|EMAIL|PERSON|ACCT_NO)_\d+)", preview)
+    empty_out = enforce_output_budget({}, tool_name="search_policies", max_chars=cap)
+    assert empty_out == {
+        "output": "(search_policies completed with no output)",
+        "truncated": False,
+    }
 
 
 @pytest.mark.asyncio
