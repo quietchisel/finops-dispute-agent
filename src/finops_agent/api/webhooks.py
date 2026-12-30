@@ -28,6 +28,7 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from pydantic import SecretStr
 
 from finops_agent.config import Settings
+from finops_agent.db.checkpointer import FencedAsyncPostgresSaver
 from finops_agent.privacy import PIIVault, PrivacyConfigError, PrivacyError
 
 logger = logging.getLogger(__name__)
@@ -77,9 +78,39 @@ class WebhookIntakeResult:
     job_id: uuid.UUID | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ParsedConversationClosure:
+    """Validated ``conversation_status_changed`` (``resolved``) payload ready for cleanup."""
+
+    delivery_id: str
+    account_id: int
+    conversation_id: int
+
+    @property
+    def session_id(self) -> str:
+        """Canonical session/thread identifier scoped to account and conversation."""
+        return f"conv:{self.account_id}:{self.conversation_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationClosureResult:
+    """Summary of an idempotent resolved-conversation cleanup run."""
+
+    account_id: int
+    conversation_id: int
+    thread_id: str
+    terminated_jobs: int
+    expired_proposals: int
+    purged_pii_rows: int
+
+
 WebhookIntakeHandler = Callable[
     [ParsedChatwootMessage, PIIVault],
     Awaitable[WebhookIntakeResult],
+]
+WebhookClosureHandler = Callable[
+    [ParsedConversationClosure, PIIVault],
+    Awaitable[ConversationClosureResult],
 ]
 
 
@@ -225,6 +256,156 @@ def parse_actionable_message(
         content=content,
         sender_name=sender_name,
         payload_sha256=payload_sha256,
+    )
+
+
+def parse_conversation_closure(
+    payload: dict[str, Any],
+    *,
+    delivery_id: str,
+) -> ParsedConversationClosure | None:
+    """Extract required positive IDs from a resolved ``conversation_status_changed`` webhook."""
+    account = _as_dict(payload.get("account"))
+    conversation = _as_dict(payload.get("conversation"))
+
+    account_id = (
+        _extract_positive_int(account.get("id"))
+        if account is not None
+        else _extract_positive_int(payload.get("account_id"))
+    )
+    if account_id is None and conversation is not None:
+        account_id = _extract_positive_int(conversation.get("account_id"))
+
+    conversation_id = (
+        _extract_positive_int(conversation.get("id"))
+        if conversation is not None
+        else _extract_positive_int(payload.get("id"))
+    )
+    if account_id is None or conversation_id is None:
+        return None
+
+    return ParsedConversationClosure(
+        delivery_id=delivery_id,
+        account_id=account_id,
+        conversation_id=conversation_id,
+    )
+
+
+def _extract_conversation_status(payload: dict[str, Any]) -> Any:
+    """Extract conversation status from top-level or nested ``conversation`` object."""
+    if "status" in payload:
+        return payload.get("status")
+    conversation = _as_dict(payload.get("conversation"))
+    if conversation is not None and "status" in conversation:
+        return conversation.get("status")
+    return None
+
+
+async def purge_resolved_conversation(
+    pool: AsyncConnectionPool[Any],
+    vault: PIIVault,
+    *,
+    account_id: int,
+    conversation_id: int,
+    delivery_id: str,
+) -> ConversationClosureResult:
+    """Race-free, idempotent closure cleanup for a resolved Chatwoot conversation.
+
+    Acquires the canonical conversation advisory lock (``finops:conv:<account>:<conv>``),
+    terminates active ``queued``/``running`` jobs into valid terminal state ``'failed'``
+    while incrementing ``fencing_epoch``, marks pending HITL proposals as ``'expired'``,
+    physically purges ``audit.pii_vault`` and ``langgraph.*`` checkpoints, and appends a
+    structured ``conversation_resolved_purged`` audit event with zero raw PII.
+    """
+    thread_id = f"conv:{account_id}:{conversation_id}"
+    advisory_key = f"finops:conv:{account_id}:{conversation_id}"
+
+    async with pool.connection() as conn, conn.transaction():
+        async with conn.cursor() as cur:
+            await cur.execute("SET LOCAL lock_timeout = '3000ms'")
+            await cur.execute("SET LOCAL statement_timeout = '5000ms'")
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (advisory_key,),
+            )
+            await cur.execute(
+                """
+                UPDATE audit.agent_jobs
+                SET status = 'failed',
+                    lease_owner = NULL,
+                    lease_until = NULL,
+                    fencing_epoch = fencing_epoch + 1,
+                    last_error = 'conversation_resolved_terminated',
+                    updated_at = NOW()
+                WHERE account_id = %s
+                  AND conversation_id = %s
+                  AND status IN ('queued', 'running')
+                RETURNING job_id
+                """,
+                (account_id, conversation_id),
+            )
+            terminated_rows = await cur.fetchall()
+            terminated_jobs = len(terminated_rows)
+
+            await cur.execute(
+                """
+                UPDATE audit.hitl_proposals
+                SET status = 'expired',
+                    updated_at = NOW()
+                WHERE account_id = %s
+                  AND conversation_id = %s
+                  AND status = 'pending'
+                RETURNING proposal_id
+                """,
+                (account_id, conversation_id),
+            )
+            expired_rows = await cur.fetchall()
+            expired_proposals = len(expired_rows)
+
+        purged_pii_rows = await vault.purge_session(conn, thread_id)
+
+    # All active jobs are now committed as 'failed' with an incremented fencing_epoch,
+    # so any in-flight worker's next checkpoint write raises FencingError.
+    checkpointer = FencedAsyncPostgresSaver(pool)
+    await checkpointer.adelete_thread(thread_id)
+
+    audit_payload: dict[str, Any] = {
+        "delivery_id": delivery_id,
+        "account_id": account_id,
+        "conversation_id": conversation_id,
+        "terminated_jobs": terminated_jobs,
+        "expired_proposals": expired_proposals,
+        "purged_pii_rows": purged_pii_rows,
+    }
+    async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO audit.audit_events (
+                job_id,
+                trace_id,
+                thread_id,
+                event_type,
+                actor,
+                payload
+            )
+            VALUES (NULL, %s, %s, %s, %s, %s)
+            """,
+            (
+                str(uuid.uuid4()),
+                thread_id,
+                "conversation_resolved_purged",
+                "chatwoot_webhook",
+                Jsonb(audit_payload),
+            ),
+        )
+
+    return ConversationClosureResult(
+        account_id=account_id,
+        conversation_id=conversation_id,
+        thread_id=thread_id,
+        terminated_jobs=terminated_jobs,
+        expired_proposals=expired_proposals,
+        purged_pii_rows=purged_pii_rows,
     )
 
 
@@ -385,6 +566,7 @@ def create_chatwoot_webhook_router(
     pool_holder: list[AsyncConnectionPool[Any]],
     conninfo: str,
     intake_handler: WebhookIntakeHandler | None = None,
+    closure_handler: WebhookClosureHandler | None = None,
     clock: ClockFn | None = None,
 ) -> APIRouter:
     """Build the ``POST /webhooks/chatwoot`` FastAPI router."""
@@ -506,7 +688,137 @@ def create_chatwoot_webhook_router(
                 content={"detail": "invalid_payload_structure"},
             )
 
-        # 6. Fail-closed echo & event filter (always 200 OK to prevent Chatwoot retry storms).
+        # 6. Handle conversation_status_changed strictly on status == "resolved".
+        if payload.get("event") == "conversation_status_changed":
+            raw_conv_status = _extract_conversation_status(payload)
+            if raw_conv_status is None:
+                logger.info(
+                    "webhook_outcome=ignored_echo_or_event reason=unsupported_event delivery_id=%s",
+                    delivery_id,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={"status": "ignored", "reason": "unsupported_event"},
+                )
+            if not isinstance(raw_conv_status, str) or raw_conv_status != "resolved":
+                logger.info(
+                    "webhook_outcome=ignored_echo_or_event reason=non_resolved_conversation_status delivery_id=%s",
+                    delivery_id,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={"status": "ignored", "reason": "non_resolved_conversation_status"},
+                )
+
+            closure = parse_conversation_closure(payload, delivery_id=delivery_id)
+            if closure is None:
+                logger.warning(
+                    "webhook_outcome=rejected_auth_or_schema reason=missing_required_fields delivery_id=%s",
+                    delivery_id,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "missing_required_fields"},
+                )
+
+            try:
+                vault = PIIVault.from_settings(settings)
+            except PrivacyConfigError:
+                logger.error(
+                    "webhook_outcome=rejected_auth_or_schema reason=pii_vault_not_configured delivery_id=%s",
+                    delivery_id,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "pii_vault_not_configured"},
+                )
+
+            try:
+                if closure_handler is not None:
+                    closure_result = await closure_handler(closure, vault)
+                elif pool_holder:
+                    closure_result = await purge_resolved_conversation(
+                        pool_holder[0],
+                        vault,
+                        account_id=closure.account_id,
+                        conversation_id=closure.conversation_id,
+                        delivery_id=delivery_id,
+                    )
+                elif conninfo.strip():
+                    temp_pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
+                        conninfo=conninfo,
+                        min_size=1,
+                        max_size=2,
+                        open=False,
+                        check=AsyncConnectionPool.check_connection,
+                        kwargs={
+                            "connect_timeout": settings.db_connect_timeout_seconds,
+                            "autocommit": True,
+                        },
+                    )
+                    await temp_pool.open(wait=True)
+                    try:
+                        closure_result = await purge_resolved_conversation(
+                            temp_pool,
+                            vault,
+                            account_id=closure.account_id,
+                            conversation_id=closure.conversation_id,
+                            delivery_id=delivery_id,
+                        )
+                    finally:
+                        await temp_pool.close()
+                else:
+                    logger.error(
+                        "webhook_outcome=rejected_auth_or_schema reason=database_not_configured delivery_id=%s",
+                        delivery_id,
+                    )
+                    return JSONResponse(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        content={"detail": "database_unavailable"},
+                    )
+            except PrivacyError as exc:
+                logger.error(
+                    "webhook_outcome=rejected_auth_or_schema reason=privacy_error error_type=%s delivery_id=%s",
+                    type(exc).__name__,
+                    delivery_id,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "privacy_vault_unavailable"},
+                )
+            except (psycopg.Error, PoolTimeout, TimeoutError, OSError) as exc:
+                logger.error(
+                    "webhook_outcome=rejected_auth_or_schema reason=database_error error_type=%s delivery_id=%s",
+                    type(exc).__name__,
+                    delivery_id,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"detail": "database_unavailable"},
+                )
+
+            logger.info(
+                "webhook_outcome=conversation_resolved_purged delivery_id=%s thread_id=%s "
+                "terminated_jobs=%d expired_proposals=%d purged_pii_rows=%d",
+                delivery_id,
+                closure_result.thread_id,
+                closure_result.terminated_jobs,
+                closure_result.expired_proposals,
+                closure_result.purged_pii_rows,
+            )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "status": "cleaned",
+                    "delivery_id": delivery_id,
+                    "thread_id": closure_result.thread_id,
+                    "terminated_jobs": closure_result.terminated_jobs,
+                    "expired_proposals": closure_result.expired_proposals,
+                    "purged_pii_rows": closure_result.purged_pii_rows,
+                },
+            )
+
+        # 7. Fail-closed echo & event filter (always 200 OK to prevent Chatwoot retry storms).
         ignore_reason = evaluate_webhook_filter(
             payload,
             agent_service_user_id=settings.agent_service_user_id,
