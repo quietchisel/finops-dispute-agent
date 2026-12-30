@@ -157,6 +157,46 @@ class Settings(BaseSettings):
         le=1800,
         alias="WORKER_HEARTBEAT_SECONDS",
     )
+    worker_concurrency: int = Field(
+        default=4,
+        ge=1,
+        le=64,
+        alias="WORKER_CONCURRENCY",
+    )
+    worker_poll_interval_seconds: float = Field(
+        default=0.2,
+        gt=0.0,
+        le=60.0,
+        alias="WORKER_POLL_INTERVAL_SECONDS",
+    )
+    worker_drain_timeout_seconds: float = Field(
+        default=25.0,
+        ge=0.0,
+        le=300.0,
+        alias="WORKER_DRAIN_TIMEOUT_SECONDS",
+    )
+    worker_watchdog_interval_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        le=3600.0,
+        alias="WORKER_WATCHDOG_INTERVAL_SECONDS",
+    )
+    worker_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        alias="WORKER_MAX_ATTEMPTS",
+    )
+    mcp_internal_base_url: str = Field(
+        default="http://127.0.0.1:8000",
+        alias="MCP_INTERNAL_BASE_URL",
+    )
+    mcp_http_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        alias="MCP_HTTP_TIMEOUT_SECONDS",
+    )
     pgvector_iterative_scan: Literal["relaxed_order", "strict_order"] = Field(
         default="relaxed_order",
         alias="PGVECTOR_ITERATIVE_SCAN",
@@ -253,6 +293,8 @@ class Settings(BaseSettings):
         "webhook_max_body_bytes",
         "worker_lease_seconds",
         "worker_heartbeat_seconds",
+        "worker_concurrency",
+        "worker_max_attempts",
         "embedding_dimensions",
         "llm_max_retries",
         mode="before",
@@ -263,18 +305,31 @@ class Settings(BaseSettings):
             raise ValueError("Boolean values are not allowed for integer configuration fields.")
         return value
 
-    @field_validator("llm_timeout_seconds", mode="before")
+    @field_validator(
+        "llm_timeout_seconds",
+        "worker_poll_interval_seconds",
+        "worker_drain_timeout_seconds",
+        "worker_watchdog_interval_seconds",
+        "mcp_http_timeout_seconds",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_for_float(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("Boolean values are not allowed for float configuration fields.")
         return value
 
-    @field_validator("llm_timeout_seconds")
+    @field_validator(
+        "llm_timeout_seconds",
+        "worker_poll_interval_seconds",
+        "worker_drain_timeout_seconds",
+        "worker_watchdog_interval_seconds",
+        "mcp_http_timeout_seconds",
+    )
     @classmethod
     def _validate_finite_timeout(cls, value: float) -> float:
         if not math.isfinite(value):
-            raise ValueError(f"llm_timeout_seconds must be finite, got {value!r}.")
+            raise ValueError(f"Timeout/interval setting must be finite, got {value!r}.")
         return float(value)
 
     @classmethod
