@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import json
 import logging
@@ -101,6 +102,16 @@ def init_langfuse_client(
     return client
 
 
+def _unregister_langfuse_atexit(client: Any) -> None:
+    """Unregister Langfuse's synchronous atexit shutdown handler if present."""
+    resources: object = getattr(client, "_resources", None)
+    if resources is None:
+        return
+    shutdown_hook: object = getattr(resources, "shutdown", None)
+    if callable(shutdown_hook):
+        atexit.unregister(shutdown_hook)
+
+
 def _deregister_langfuse_resources(client: Any) -> None:
     """Remove a shut-down client's resource manager from Langfuse's singleton registry."""
     resources: object = getattr(client, "_resources", None)
@@ -110,13 +121,22 @@ def _deregister_langfuse_resources(client: Any) -> None:
     if not isinstance(instances_obj, dict):
         return
     instances = cast(dict[Any, Any], instances_obj)
-    raw_pk: object = getattr(resources, "public_key", None)
-    if raw_pk is not None and instances.get(raw_pk) is resources:
-        instances.pop(raw_pk, None)
-        return
-    for key, value in list(instances.items()):
-        if value is resources:
-            instances.pop(key, None)
+
+    def _remove() -> None:
+        raw_pk: object = getattr(resources, "public_key", None)
+        if raw_pk is not None and instances.get(raw_pk) is resources:
+            instances.pop(raw_pk, None)
+            return
+        for key, value in list(instances.items()):
+            if value is resources:
+                instances.pop(key, None)
+
+    lock: object = getattr(type(resources), "_lock", None)
+    if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
+        with cast(Any, lock):
+            _remove()
+    else:
+        _remove()
 
 
 def shutdown_langfuse_client(
@@ -134,6 +154,7 @@ def shutdown_langfuse_client(
     if client is None:
         return True
 
+    _unregister_langfuse_atexit(client)
     errors: list[BaseException] = []
 
     def _run_shutdown() -> None:
@@ -141,20 +162,27 @@ def shutdown_langfuse_client(
             flush_fn: object = getattr(client, "flush", None)
             if callable(flush_fn):
                 flush_fn()
-            shutdown_fn: object = getattr(client, "shutdown", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
         except Exception as exc:
             errors.append(exc)
+        finally:
+            try:
+                shutdown_fn: object = getattr(client, "shutdown", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
+            except Exception as exc:
+                errors.append(exc)
 
     worker = threading.Thread(
         target=_run_shutdown,
         name="langfuse-bounded-shutdown",
         daemon=True,
     )
-    worker.start()
-    worker.join(timeout=effective_timeout)
-    _deregister_langfuse_resources(client)
+    try:
+        worker.start()
+        worker.join(timeout=effective_timeout)
+    finally:
+        _unregister_langfuse_atexit(client)
+        _deregister_langfuse_resources(client)
 
     if worker.is_alive():
         logger.warning(

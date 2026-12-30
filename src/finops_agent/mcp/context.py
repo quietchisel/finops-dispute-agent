@@ -52,6 +52,7 @@ _FORBIDDEN_PROXY_HEADERS = frozenset(
 )
 _PLACEHOLDER_SECRETS = frozenset({"changeme", "placeholder"})
 _LOWERCASE_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_OPERATOR_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
 
 OperatorRole = Literal["agent_worker", "l2_operator", "l3_supervisor", "system_admin"]
 ClockFn = Callable[[], float]
@@ -116,6 +117,7 @@ class FinOpsContext(BaseModel):
     job_id: uuid.UUID
     fencing_epoch: int = Field(ge=0, le=PG_BIGINT_MAX)
     operator_role: OperatorRole
+    operator_id: str | None = None
     clearance_level: int = Field(ge=0, le=32767)
     ts: int = Field(ge=0, le=PG_BIGINT_MAX)
 
@@ -139,6 +141,16 @@ class FinOpsContext(BaseModel):
             raise ValueError("thread_id must not be blank.")
         return stripped
 
+    @field_validator("operator_id")
+    @classmethod
+    def _validate_and_normalize_operator_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if _OPERATOR_ID_RE.fullmatch(cleaned) is None:
+            raise ValueError("operator_id must match ^[A-Za-z0-9._:@-]{1,128}$.")
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_thread_id_binding(self) -> FinOpsContext:
         expected = f"conv:{self.account_id}:{self.conversation_id}"
@@ -150,8 +162,11 @@ class FinOpsContext(BaseModel):
 
     def canonical_json_bytes(self) -> bytes:
         """Serialize context into canonical UTF-8 JSON bytes for signing."""
+        payload = self.model_dump(mode="json")
+        if self.operator_id is None:
+            payload.pop("operator_id", None)
         serialized = json.dumps(
-            self.model_dump(mode="json"),
+            payload,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,

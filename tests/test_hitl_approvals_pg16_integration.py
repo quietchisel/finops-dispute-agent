@@ -100,6 +100,7 @@ def _headers(
         job_id=uuid.uuid4(),
         fencing_epoch=1,
         operator_role=role,
+        operator_id=operator_id,
         clearance_level=3,
         ts=FIXED_NOW,
     )

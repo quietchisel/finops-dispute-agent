@@ -308,19 +308,21 @@ async def purge_resolved_conversation(
     account_id: int,
     conversation_id: int,
     delivery_id: str,
+    connect_timeout_seconds: float | None = None,
 ) -> ConversationClosureResult:
-    """Race-free, idempotent closure cleanup for a resolved Chatwoot conversation.
+    """Race-free, idempotent single-transaction cleanup for a resolved Chatwoot conversation.
 
-    Acquires the canonical conversation advisory lock (``finops:conv:<account>:<conv>``),
-    terminates active ``queued``/``running`` jobs into valid terminal state ``'failed'``
-    while incrementing ``fencing_epoch``, marks pending HITL proposals as ``'expired'``,
-    physically purges ``audit.pii_vault`` and ``langgraph.*`` checkpoints, and appends a
-    structured ``conversation_resolved_purged`` audit event with zero raw PII.
+    Follows the global lock hierarchy ``finops:conv -> hitl_proposals -> agent_jobs``:
+    acquires the canonical conversation advisory lock, expires ``pending`` and unexecuted
+    ``approved`` HITL proposals ordered by ``proposal_id ASC``, terminates ``queued``/``running``
+    jobs ordered by ``job_id ASC`` while incrementing ``fencing_epoch``, purges
+    ``audit.pii_vault`` and ``langgraph.*`` checkpoints, and appends a
+    ``conversation_resolved_purged`` audit event — all inside one ACID transaction.
     """
     thread_id = f"conv:{account_id}:{conversation_id}"
     advisory_key = f"finops:conv:{account_id}:{conversation_id}"
 
-    async with pool.connection() as conn, conn.transaction():
+    async with pool.connection(timeout=connect_timeout_seconds) as conn, conn.transaction():
         async with conn.cursor() as cur:
             await cur.execute("SET LOCAL lock_timeout = '3000ms'")
             await cur.execute("SET LOCAL statement_timeout = '5000ms'")
@@ -328,6 +330,29 @@ async def purge_resolved_conversation(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                 (advisory_key,),
             )
+            # 1. Expire pending and unexecuted approved HITL proposals (proposal_id ASC).
+            await cur.execute(
+                """
+                UPDATE audit.hitl_proposals
+                SET status = 'expired',
+                    updated_at = NOW()
+                WHERE proposal_id IN (
+                    SELECT proposal_id
+                    FROM audit.hitl_proposals
+                    WHERE account_id = %s
+                      AND conversation_id = %s
+                      AND status IN ('pending', 'approved')
+                    ORDER BY proposal_id ASC
+                    FOR UPDATE
+                )
+                RETURNING proposal_id
+                """,
+                (account_id, conversation_id),
+            )
+            expired_rows = await cur.fetchall()
+            expired_proposals = len(expired_rows)
+
+            # 2. Terminate queued/running jobs and bump fencing_epoch (job_id ASC).
             await cur.execute(
                 """
                 UPDATE audit.agent_jobs
@@ -337,9 +362,15 @@ async def purge_resolved_conversation(
                     fencing_epoch = fencing_epoch + 1,
                     last_error = 'conversation_resolved_terminated',
                     updated_at = NOW()
-                WHERE account_id = %s
-                  AND conversation_id = %s
-                  AND status IN ('queued', 'running')
+                WHERE job_id IN (
+                    SELECT job_id
+                    FROM audit.agent_jobs
+                    WHERE account_id = %s
+                      AND conversation_id = %s
+                      AND status IN ('queued', 'running')
+                    ORDER BY job_id ASC
+                    FOR UPDATE
+                )
                 RETURNING job_id
                 """,
                 (account_id, conversation_id),
@@ -347,57 +378,42 @@ async def purge_resolved_conversation(
             terminated_rows = await cur.fetchall()
             terminated_jobs = len(terminated_rows)
 
-            await cur.execute(
-                """
-                UPDATE audit.hitl_proposals
-                SET status = 'expired',
-                    updated_at = NOW()
-                WHERE account_id = %s
-                  AND conversation_id = %s
-                  AND status = 'pending'
-                RETURNING proposal_id
-                """,
-                (account_id, conversation_id),
-            )
-            expired_rows = await cur.fetchall()
-            expired_proposals = len(expired_rows)
-
+        # 3. Physically purge audit.pii_vault via nested SAVEPOINT on the same connection.
         purged_pii_rows = await vault.purge_session(conn, thread_id)
 
-    # All active jobs are now committed as 'failed' with an incremented fencing_epoch,
-    # so any in-flight worker's next checkpoint write raises FencingError.
-    checkpointer = FencedAsyncPostgresSaver(pool)
-    await checkpointer.adelete_thread(thread_id)
+        # 4. Physically delete langgraph.* checkpoint rows directly on the same connection.
+        await FencedAsyncPostgresSaver.adelete_thread_in_conn(conn, thread_id)
 
-    audit_payload: dict[str, Any] = {
-        "delivery_id": delivery_id,
-        "account_id": account_id,
-        "conversation_id": conversation_id,
-        "terminated_jobs": terminated_jobs,
-        "expired_proposals": expired_proposals,
-        "purged_pii_rows": purged_pii_rows,
-    }
-    async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
-        await cur.execute(
-            """
-            INSERT INTO audit.audit_events (
-                job_id,
-                trace_id,
-                thread_id,
-                event_type,
-                actor,
-                payload
+        # 5. Record non-PII closure audit event atomically in the same transaction.
+        audit_payload: dict[str, Any] = {
+            "delivery_id": delivery_id,
+            "account_id": account_id,
+            "conversation_id": conversation_id,
+            "terminated_jobs": terminated_jobs,
+            "expired_proposals": expired_proposals,
+            "purged_pii_rows": purged_pii_rows,
+        }
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO audit.audit_events (
+                    job_id,
+                    trace_id,
+                    thread_id,
+                    event_type,
+                    actor,
+                    payload
+                )
+                VALUES (NULL, %s, %s, %s, %s, %s)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    thread_id,
+                    "conversation_resolved_purged",
+                    "chatwoot_webhook",
+                    Jsonb(audit_payload),
+                ),
             )
-            VALUES (NULL, %s, %s, %s, %s, %s)
-            """,
-            (
-                str(uuid.uuid4()),
-                thread_id,
-                "conversation_resolved_purged",
-                "chatwoot_webhook",
-                Jsonb(audit_payload),
-            ),
-        )
 
     return ConversationClosureResult(
         account_id=account_id,
@@ -743,6 +759,7 @@ def create_chatwoot_webhook_router(
                         account_id=closure.account_id,
                         conversation_id=closure.conversation_id,
                         delivery_id=delivery_id,
+                        connect_timeout_seconds=float(settings.db_connect_timeout_seconds),
                     )
                 elif conninfo.strip():
                     temp_pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
@@ -756,14 +773,18 @@ def create_chatwoot_webhook_router(
                             "autocommit": True,
                         },
                     )
-                    await temp_pool.open(wait=True)
                     try:
+                        await temp_pool.open(
+                            wait=True,
+                            timeout=float(settings.db_connect_timeout_seconds),
+                        )
                         closure_result = await purge_resolved_conversation(
                             temp_pool,
                             vault,
                             account_id=closure.account_id,
                             conversation_id=closure.conversation_id,
                             delivery_id=delivery_id,
+                            connect_timeout_seconds=float(settings.db_connect_timeout_seconds),
                         )
                     finally:
                         await temp_pool.close()

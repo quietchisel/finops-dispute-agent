@@ -249,6 +249,23 @@ class FencedAsyncPostgresSaver(BasePostgresSaver):
         for item in items:
             yield item
 
+    @staticmethod
+    async def adelete_thread_in_conn(conn: AsyncConnection[Any], thread_id: str) -> None:
+        """Delete all checkpoint rows for ``thread_id`` directly on the caller's transaction."""
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM langgraph.checkpoint_writes WHERE thread_id = %s",
+                (thread_id,),
+            )
+            await cur.execute(
+                "DELETE FROM langgraph.checkpoint_blobs WHERE thread_id = %s",
+                (thread_id,),
+            )
+            await cur.execute(
+                "DELETE FROM langgraph.checkpoints WHERE thread_id = %s",
+                (thread_id,),
+            )
+
     async def adelete_thread(self, thread_id: str) -> None:
         """Physically delete all checkpoint rows for ``thread_id`` in one transaction."""
         async with self._pool.connection() as conn, conn.transaction():

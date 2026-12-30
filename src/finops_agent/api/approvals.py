@@ -212,14 +212,14 @@ class InternalHostSecurityMiddleware:
 
 
 def validate_operator_id(raw_operator_id: str | None) -> str:
-    """Validate and normalize the caller's ``X-FinOps-Operator-Id`` header."""
+    """Validate and lowercase-normalize an operator identifier."""
     if raw_operator_id is None or not raw_operator_id.strip():
         raise ApprovalServiceError(
             "Missing required X-FinOps-Operator-Id header.",
             status_code=status.HTTP_401_UNAUTHORIZED,
             error_code="MISSING_OPERATOR_ID",
         )
-    cleaned = raw_operator_id.strip()
+    cleaned = raw_operator_id.strip().lower()
     if _OPERATOR_ID_RE.fullmatch(cleaned) is None:
         raise ApprovalServiceError(
             "Malformed X-FinOps-Operator-Id header.",
@@ -342,6 +342,12 @@ async def record_proposal_decision(
             error_code="INSUFFICIENT_OPERATOR_ROLE",
         )
     cleaned_operator_id = validate_operator_id(operator_id)
+    if ctx.operator_id is not None and cleaned_operator_id != ctx.operator_id:
+        raise ApprovalServiceError(
+            "Operator ID does not match signed X-FinOps-Context operator_id.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code="OPERATOR_ID_MISMATCH",
+        )
     if now is not None and (now.tzinfo is None or now.utcoffset() is None):
         raise ValueError("now must be timezone-aware.")
 
@@ -349,7 +355,32 @@ async def record_proposal_decision(
     sanitized_comment = active_redactor.redact(reason.strip()).redacted_text if reason else ""
 
     async with pool.connection() as conn, conn.transaction():
+        # Global lock hierarchy: finops:conv advisory lock -> hitl_proposals -> agent_jobs.
         async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT conversation_id
+                FROM audit.hitl_proposals
+                WHERE proposal_id = %s
+                  AND account_id = %s
+                """,
+                (proposal_id, ctx.account_id),
+            )
+            conv_row = await cur.fetchone()
+
+        if conv_row is None:
+            raise ApprovalServiceError(
+                "HITL proposal was not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+                error_code="PROPOSAL_NOT_FOUND",
+            )
+
+        locked_conversation_id = int(conv_row[0])
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"finops:conv:{ctx.account_id}:{locked_conversation_id}",),
+            )
             await cur.execute(
                 """
                 SELECT
@@ -655,7 +686,25 @@ def create_hitl_approval_router(
                     status_code=status.HTTP_403_FORBIDDEN,
                     error_code="INSUFFICIENT_OPERATOR_ROLE",
                 )
-            operator_id = validate_operator_id(request.headers.get(OPERATOR_ID_HEADER_NAME))
+            if ctx.operator_id is None or not ctx.operator_id.strip():
+                raise ApprovalServiceError(
+                    "Signed X-FinOps-Context is missing required operator_id.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    error_code="MISSING_SIGNED_OPERATOR_ID",
+                )
+            operator_id = validate_operator_id(ctx.operator_id)
+            header_operator_id = request.headers.get(OPERATOR_ID_HEADER_NAME)
+            if header_operator_id is not None:
+                cleaned_header_op = header_operator_id.strip().lower()
+                if (
+                    _OPERATOR_ID_RE.fullmatch(cleaned_header_op) is None
+                    or cleaned_header_op != operator_id
+                ):
+                    raise ApprovalServiceError(
+                        "X-FinOps-Operator-Id header does not match signed operator_id.",
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        error_code="OPERATOR_ID_MISMATCH",
+                    )
             pool = _require_pool()
             queue = PGJobQueue(pool, redactor=active_redactor)
             result = await record_proposal_decision(

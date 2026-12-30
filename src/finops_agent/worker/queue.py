@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import math
 import re
+import secrets
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -178,6 +180,10 @@ RETURNING
 
 class FencingError(RuntimeError):
     """Raised when a worker loses its lease or attempts a stale-epoch transition."""
+
+
+class _AdvisoryLockContended(Exception):
+    """Internal sentinel raised to roll back row locks when a conversation lock is busy."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,6 +359,7 @@ class PGJobQueue:
             contention_retries < _MAX_CLAIM_RETRIES and dead_letter_sweeps < _MAX_DEAD_LETTER_SWEEPS
         ):
             dead_lettered = False
+            sleep_retry = False
             async with self._pool.connection() as conn:
                 try:
                     async with conn.transaction(), conn.cursor() as cur:
@@ -369,9 +376,12 @@ class PGJobQueue:
                         lease_expired = bool(candidate[5])
 
                         await cur.execute(
-                            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                            "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
                             (f"finops:conv:{account_id}:{conversation_id}",),
                         )
+                        lock_row = await cur.fetchone()
+                        if not lock_row or not bool(lock_row[0]):
+                            raise _AdvisoryLockContended
 
                         if (
                             candidate_status == "running"
@@ -454,6 +464,20 @@ class PGJobQueue:
                                 if claimed is not None:
                                     return _row_to_job_record(claimed)
                                 contention_retries += 1
+                except _AdvisoryLockContended:
+                    logger.debug(
+                        "Conversation advisory lock contended for worker=%s; retrying",
+                        cleaned_worker,
+                    )
+                    contention_retries += 1
+                    sleep_retry = True
+                except psycopg.errors.DeadlockDetected:
+                    logger.debug(
+                        "DeadlockDetected during claim_next_job for worker=%s; retrying",
+                        cleaned_worker,
+                    )
+                    contention_retries += 1
+                    sleep_retry = True
                 except psycopg.errors.UniqueViolation as exc:
                     if exc.diag.constraint_name == _ACTIVE_CONVERSATION_INDEX:
                         logger.debug(
@@ -464,6 +488,10 @@ class PGJobQueue:
                         contention_retries += 1
                         continue
                     raise
+
+            if sleep_retry:
+                await asyncio.sleep(0.02 + secrets.randbelow(31) / 1000.0)
+                continue
 
             if dead_lettered:
                 dead_letter_sweeps += 1

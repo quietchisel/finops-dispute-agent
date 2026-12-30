@@ -63,6 +63,7 @@ def _make_ctx(
     account_id: int = 1,
     conversation_id: int = 42,
     operator_role: OperatorRole = "l2_operator",
+    operator_id: str | None = None,
     ts: int = FIXED_NOW,
 ) -> FinOpsContext:
     return FinOpsContext(
@@ -72,6 +73,7 @@ def _make_ctx(
         job_id=uuid.uuid4(),
         fencing_epoch=1,
         operator_role=operator_role,
+        operator_id=operator_id,
         clearance_level=2,
         ts=ts,
     )
@@ -85,7 +87,7 @@ def _signed_hitl_headers(
     extra: dict[str, str] | None = None,
 ) -> dict[str, str]:
     headers = build_finops_context_headers(
-        _make_ctx(operator_role=role, ts=ts),
+        _make_ctx(operator_role=role, operator_id=operator_id, ts=ts),
         MCP_CONTEXT_SECRET,
     )
     if operator_id is not None:
@@ -324,14 +326,14 @@ async def test_hitl_routes_enforce_role_query_bounds_and_extra_forbid() -> None:
         )
         assert r_extra.status_code == 422
 
-        # Missing operator ID header -> 401
+        # Missing signed operator ID -> 403
         r_no_op = await client.post(
             f"/internal/hitl/proposals/{pid}/decisions",
             headers=_signed_hitl_headers(role="l2_operator", operator_id=None),
             json={"decision": "approved"},
         )
-        assert r_no_op.status_code == 401
-        assert r_no_op.json()["error_code"] == "MISSING_OPERATOR_ID"
+        assert r_no_op.status_code == 403
+        assert r_no_op.json()["error_code"] == "MISSING_SIGNED_OPERATOR_ID"
 
         # Without a DB pool, authorized request fails closed with 503
         r_no_db = await client.get("/internal/hitl/proposals", headers=l2_headers)
@@ -447,14 +449,17 @@ def test_shutdown_langfuse_client_handles_none_success_error_and_timeout() -> No
     assert shutdown_langfuse_client(_OkClient(), timeout_seconds=1.0) is True
     assert calls == ["flush", "shutdown"]
 
+    err_calls: list[str] = []
+
     class _ErrClient:
         def flush(self) -> None:
             raise RuntimeError("network unreachable")
 
         def shutdown(self) -> None:
-            calls.append("unreachable")
+            err_calls.append("shutdown")
 
     assert shutdown_langfuse_client(_ErrClient(), timeout_seconds=1.0) is False
+    assert err_calls == ["shutdown"]
 
     blocker = threading.Event()
 
