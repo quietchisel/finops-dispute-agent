@@ -12,11 +12,14 @@ Authoritative rationale lives in [docs/adr/](docs/adr/); keep this file strictly
 | `src/finops_agent/privacy/` | 6-class checksum PII redaction, Fernet `audit.pii_vault`, OTel span masking | Run synchronously before data enters LangGraph state or telemetry |
 | `src/finops_agent/rag/` | `rag.policy_chunks` ingestion (`jieba`), ACL pre-filter, hybrid RRF + cloud rerank | Always set `SET LOCAL hnsw.iterative_scan = relaxed_order;`; zero local model weights |
 | `src/finops_agent/mcp/` | Dual ASGI `MCPServer` (`/internal/mcp/read`, `/write`), `CoreBankingAdapter` | Sole holder of Chatwoot token and `mock_core` DB access; Pydantic `extra="forbid"` |
-| `src/finops_agent/graph/` | LangGraph 1.3.5 main graph (bounded `investigate` node), deterministic L1–L3 policy | Zero direct DB table access; zero side effects prior to `interrupt()` |
-| `src/finops_agent/guardrails/` | Post-generation compliance checks (`FIN-OUT-01`..`05`), GB 45438-2025 labeling | Deterministic Python enforcement synchronously; LLM judge in offline `evals/` |
+| `src/finops_agent/agent/` | LangGraph 1.3.5 main graph (`src/finops_agent/agent/graph.py`, bounded `investigate` node), deterministic L1–L3 policy, HITL proposals | Zero direct `mock_core` access; `hitl_approval_gate` has zero side effects prior to `interrupt()` |
+| `src/finops_agent/agent/guardrails.py` | Post-generation compliance checks (`FIN-OUT-01`..`05`), GB 45438-2025 labeling | Deterministic Python enforcement synchronously; LLM judge in offline `evals/` |
+| `src/finops_agent/db/` | Idempotent SQL migration runner, fenced PG16 checkpointer | Admin-only migrations; verify job lease and fencing epoch on every checkpoint write |
+| `src/finops_agent/llm/` | Primary-to-fallback LLM router and implicit prefix-cache helpers | Static prompt prefix first; never send `cache_control` to DeepSeek/DashScope |
+| `src/finops_agent/observability/` | Langfuse v5 client wiring and synchronous dual-layer PII/credential masking | Keep `langfuse` `mask_otel_spans` enabled; zero plaintext PII in telemetry |
 | `docs/adr/` | Frozen architectural decisions (`0001`–`0004`) | Update or supersede ADRs before altering frozen boundaries |
-| `tests/` & `evals/` | Unit, integration, red-team (`RT-01`..`RT-10`), and golden-set evaluation suites | Must pass against real `pgvector/pgvector:0.8.7-pg16` |
-| `scripts/` & `infra/` | Compose stacks, SQL init scripts, CI manifest snapshot check, decommission cleanup | Non-root container (`USER finops:10001`) with `read_only: true` rootfs |
+| `tests/` & `evals/` | Unit, integration, schema-snapshot, red-team (`RT-01`..`RT-10`), and golden-set evaluation suites | Must pass against real `pgvector/pgvector:0.8.7-pg16` |
+| `infra/` | Compose stack, `Dockerfile`, PG16 init script, and SQL migrations | Non-root container (`USER finops:10001`) with `read_only: true` rootfs |
 
 ## 2. Hard Architectural Prohibitions
 
@@ -34,7 +37,7 @@ Authoritative rationale lives in [docs/adr/](docs/adr/); keep this file strictly
 
 ## 3. Verification Commands
 
-Run locally via `make` (or invoke the identical `uv run` / `docker compose` recipes via `just` on macOS, Linux, or Windows PowerShell):
+Run locally via `make` (or invoke the identical `uv run` / `docker compose` recipes directly on macOS, Linux, or Windows PowerShell):
 
 ```bash
 make lint          # ruff check + ruff format --check
